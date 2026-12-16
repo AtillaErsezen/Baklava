@@ -9,6 +9,7 @@ Data: rows with an image (path relative to the data file, URL, or an hf: image c
 and a response column.
 Score: word-overlap F1 of the model's answers on held-out rows (10%, at most 200).
 Output: outputs/lora (adapter) and outputs/merged (16-bit model for transformers or vLLM).
+Benchmark (bench): lmms-eval (MME by default), this model against its base model.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -75,5 +76,5 @@ def main(p):
     model.save_pretrained(os.path.join(out, "lora"))
     tokenizer.save_pretrained(os.path.join(out, "lora"))
     model.save_pretrained_merged(os.path.join(out, "merged"), tokenizer, save_method="merged_16bit")
-    finish(p, sum(f1) / len(f1), "token_f1", base_model=p["base_model"], train_rows=len(train), test_rows=len(f1),
-           merged=os.path.join(out, "merged"))
+    finish(p, sum(f1) / len(f1), "token_f1", model=os.path.join(out, "merged"), base_model=p["base_model"],
+           train_rows=len(train), test_rows=len(f1))

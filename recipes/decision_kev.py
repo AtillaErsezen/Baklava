@@ -15,6 +15,7 @@ questions={column: {"type": ..., "levels": [...]}}, and the wording with instruc
 Score: Kev's benchmark objective on held-out rows (minus the mean log-loss; higher is better).
 Output: outputs/kev, a Kev checkpoint. Serve it with Kev's TypeSafe-compatible API:
 `uv run --extra serve python -m kev.serve --run <path to outputs/kev> --port 8009` in a Kev checkout.
+Benchmark (bench): Kev's public transfer suite, against the checkpoint it started from.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -117,6 +118,6 @@ def main(p):
          "--out", os.path.join(out, "eval")], cwd=repo)
     with open(os.path.join(out, "eval", "report.json")) as f:
         report = json.load(f)
-    finish(p, report.get("objective"), "kev_objective", base=p["base"], init_from=p["init_from"],
-           checkpoint=checkpoint, train_rows=len(train), test_rows=len(test),
+    finish(p, report.get("objective"), "kev_objective", model=checkpoint, base_model=p["init_from"] or None,
+           base=p["base"], train_rows=len(train), test_rows=len(test),
            report={k: report.get(k) for k in ("objective", "clean", "coverage")})

@@ -157,6 +157,49 @@ Common column names are recognised; map others with `--set columns='{"prompt": "
 without a GPU unless you pass `--force`. API keys are read from the environment (or notebook secrets) when a job
 runs and are never written into the generated files.
 
+### Benchmark, ship and report
+
+Add `--bench` to train, then benchmark each trained model on its task's public benchmark, right after
+training and on the same machine (so it works on Kaggle and cloud GPUs too). Add `--ship` to publish the winner.
+
+```bash
+uv run factory.py run llm_unsloth --data chats.jsonl --bench quick --ship hf:me/my-model --ship ollama:me/my-model
+uv run factory.py bench --model Qwen/Qwen3-1.7B --task llm --suite math --target kaggle   # any model, any target
+uv run factory.py bench --run runs/<run_id>                    # a finished run's winner, afterwards
+uv run factory.py ship runs/<run_id> --to github:me/models --dry-run
+uv run factory.py report runs/<run_id> --copy                  # REPORT.md, report.html, clipboard
+```
+
+| Task | Benchmark | Compared with |
+|---|---|---|
+| LLM | [lm-evaluation-harness](https://github.com/EleutherAI/lm-evaluation-harness): `quick` (ARC-Easy, HellaSwag, WinoGrande), `knowledge` (MMLU), `math` (GSM8K), `instruct` (IFEval), `leaderboard` (Open LLM Leaderboard v2), or any of its task names | the base model |
+| LLM from scratch | LitGPT evaluate (the same harness) | none |
+| vision-language | [lmms-eval](https://github.com/EvolvingLMMs-Lab/lmms-eval) (MME by default) | the base model |
+| speech-to-text | WER on the [Open ASR Leaderboard](https://github.com/huggingface/open_asr_leaderboard) test sets (LibriSpeech, TED-LIUM, VoxPopuli) | the base model |
+| voices | the 20 Harvard sentences, scored like [Seed-TTS-eval](https://github.com/BytedanceSpeech/seed-tts-eval) (Whisper WER, WavLM speaker similarity) plus [UTMOS](https://github.com/tarepan/SpeechMOS) naturalness | your real recordings |
+| image and video LoRA | [DreamBooth](https://github.com/google/dreambooth)'s 25 evaluation prompts scored with DINO, CLIP-I and CLIP-T; videos also get [VBench](https://github.com/Vchitect/VBench)'s frame consistency | the same prompts before training |
+| image classification, detection | [Ultralytics benchmark mode](https://docs.ultralytics.com/modes/benchmark/): accuracy and speed after export | none |
+| decision models | [Kev](https://github.com/jaredpalmer/kev)'s public transfer suite | the starting checkpoint |
+| tables, clustering | (no public benchmark fits your own data) a constant guess and a linear model; Davies-Bouldin and Calinski-Harabasz | the baselines |
+
+Shipping (private unless `--public`):
+
+| Destination | What happens |
+|---|---|
+| `hf:<user>/<repo>` | uploads the model with a model card: held-out score, benchmark table (also as `model-index` metadata, which the Hub shows on the model page), usage, settings. GGUF models then run with `ollama run hf.co/<user>/<repo>` |
+| `github:<owner>/<repo>` | a GitHub release (via `gh`) with the model zipped, `result.json`, and the report as release notes (files up to 2 GiB) |
+| `ollama:<name>` | `ollama create` from the GGUF export; `ollama push` when the name is `<user>/<model>` |
+
+Jobs on remote targets can push to the Hub themselves with `--push-to-hub`; GitHub and Ollama shipping runs here
+once the outputs are back (`compare`, then `ship`).
+
+Every run folder keeps a journal of what was done (train, launch, compare, bench, ship, with the exact commands)
+and a report built from it: `REPORT.md`, and `report.html` with **Copy Markdown** and **Download .md** buttons.
+The tabular web UI has **Copy report** and **Download report** buttons under the recommended model.
+
+> Status: the benchmark step, the report and dry-run shipping are tested with real local runs. The GPU benchmarks
+> (lm-eval, lmms-eval, ASR, voices, DreamBench, Ultralytics, Kev) and real uploads have not been run yet.
+
 ### Adding a tool
 
 Copy a file in `recipes/`, change its `RECIPE` (task, title, repo, licence, GPU, keys, params, default candidates),

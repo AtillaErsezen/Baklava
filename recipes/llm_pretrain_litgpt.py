@@ -8,6 +8,7 @@ Repo: https://github.com/Lightning-AI/litgpt
 Data: .txt files (one file, a folder or an archive), or a table with a text column.
 Score: validation loss on the last 5% of the text (lower is better), from LitGPT's CSV log.
 Output: outputs/pretrain/final (chat with `litgpt chat outputs/pretrain/final`) and outputs/sample.txt.
+Benchmark (bench): LitGPT evaluate (lm-evaluation-harness).
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -70,5 +71,5 @@ def main(p):
             f.write(sample)
     except (OSError, subprocess.TimeoutExpired) as e:
         log(f"Sampling failed: {e}")
-    finish(p, val_loss, "val_loss", higher_is_better=False, model=p["model"], checkpoint=final,
+    finish(p, val_loss, "val_loss", higher_is_better=False, model=final, architecture=p["model"],
            train_chars=cut, val_chars=len(text) - cut)

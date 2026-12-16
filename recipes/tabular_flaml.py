@@ -8,7 +8,8 @@ Repo: https://github.com/microsoft/FLAML
 Data: a table (csv, tsv, parquet, json, jsonl, xlsx; a file, hf:, openml:, kaggle: or a URL) with a target column; leave out
 ID or leaky columns with drop=[...].
 Score: accuracy (classification) or R² (regression) on a seeded 20% test split.
-Output: outputs/model.pkl (pickle.load(f).predict(new_rows_df)).
+Output: outputs/model.pkl (pickle.load(f).predict(new_rows_df)). Also scores a constant guess and a linear
+model on the same split, for scale.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -37,7 +38,8 @@ def main(p):
     automl.fit(X_train=train.drop(columns=[target]), y_train=train[target], task=kind,
                time_budget=p["time_budget"], seed=SEED, verbose=1, **extra)
     score, metric, more = table_score(kind, test[target], automl.predict(test.drop(columns=[target])))
-    with open(os.path.join(outdir(p), "model.pkl"), "wb") as f:
+    model = os.path.join(outdir(p), "model.pkl")
+    with open(model, "wb") as f:
         pickle.dump(automl, f)
-    finish(p, score, metric, target=target, kind=kind, best_estimator=automl.best_estimator,
-           best_config=automl.best_config, test_rows=len(test), **more)
+    finish(p, score, metric, model=model, target=target, kind=kind, best_estimator=automl.best_estimator,
+           best_config=automl.best_config, test_rows=len(test), baselines=table_baselines(kind, train, test, target), **more)

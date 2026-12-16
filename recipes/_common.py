@@ -424,6 +424,30 @@ def table_score(kind, y_true, y_pred):
     return float(m.r2_score(y_true, y_pred)), "r2", {"rmse": float(m.mean_squared_error(y_true, y_pred) ** 0.5)}
 
 
+def table_baselines(kind, train, test, target):
+    """Test scores of a constant guess (majority class or mean) and a plain linear model on the same
+    split: the floor a trained model has to beat."""
+    pd = need("pandas")
+    from sklearn.compose import make_column_selector, make_column_transformer
+    from sklearn.dummy import DummyClassifier, DummyRegressor
+    from sklearn.impute import SimpleImputer
+    from sklearn.linear_model import LogisticRegression, Ridge
+    from sklearn.pipeline import make_pipeline
+    from sklearn.preprocessing import OneHotEncoder, StandardScaler
+
+    X, Xt = (d.drop(columns=[target]).select_dtypes(exclude=["datetime", "datetimetz"]) for d in (train, test))
+    text = {c: object for c in X if not pd.api.types.is_numeric_dtype(X[c])}
+    X, Xt = X.astype(text), Xt.astype(text)
+    y = train[target].astype(str) if kind == "classification" else train[target]
+    prep = make_column_transformer(
+        (make_pipeline(SimpleImputer(strategy="median"), StandardScaler()), make_column_selector(dtype_include="number")),
+        (make_pipeline(SimpleImputer(strategy="most_frequent"), OneHotEncoder(handle_unknown="ignore", max_categories=20)),
+         make_column_selector(dtype_exclude="number")))
+    models = {"constant guess": DummyClassifier(strategy="most_frequent") if kind == "classification" else DummyRegressor(),
+              "linear model": make_pipeline(prep, LogisticRegression(max_iter=1000) if kind == "classification" else Ridge())}
+    return {name: round(table_score(kind, test[target], m.fit(X, y).predict(Xt))[0], 4) for name, m in models.items()}
+
+
 # ------------------------------------------------------------------ text and speech scores
 
 def _words(s):
@@ -500,20 +524,14 @@ def outdir(p):
 
 
 def finish(p, score=None, metric=None, higher_is_better=True, **info):
-    """Write outputs/result.json, which the factory reads to pick the winner, and push the outputs
-    to the Hugging Face Hub when p["push_to_hub"] names a repo."""
+    """Write outputs/result.json, which the factory reads to pick the winner. Recipes pass model=
+    (the file or folder to ship) and, when they start from one, base_model= (what to compare with)."""
     out = outdir(p)
     result = {"recipe": p.get("recipe"), "name": p.get("name"), "score": score, "metric": metric,
               "higher_is_better": higher_is_better, **info}
     with open(os.path.join(out, "result.json"), "w") as f:
         json.dump(result, f, indent=2, default=str)
     log("result:", json.dumps(result, default=str)[:600])
-    if p.get("push_to_hub"):
-        hub = need("huggingface_hub")
-        token = secret("HF_TOKEN")
-        hub.create_repo(p["push_to_hub"], private=True, exist_ok=True, token=token)
-        hub.upload_folder(folder_path=out, repo_id=p["push_to_hub"], token=token)
-        log(f"Pushed outputs to https://huggingface.co/{p['push_to_hub']}")
     return result
 
 

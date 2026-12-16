@@ -8,7 +8,8 @@ HDBSCAN over a range of cluster counts and keeps the one with the best silhouett
 Repo: https://github.com/scikit-learn/scikit-learn
 Data: a table. Uses `columns` (default: all columns except `drop` and ID-like ones); numbers are scaled,
 categories one-hot encoded, and text-like columns with more than 50 values are left out.
-Score: silhouette score on the scaled features (-1 to 1, higher is better).
+Score: silhouette score on the scaled features (-1 to 1, higher is better); Davies-Bouldin and
+Calinski-Harabasz indexes are reported too.
 Output: outputs/clusters.csv (your rows plus a cluster column) and outputs/model.pkl
 (the preprocessing and model; k-means and Gaussian mixtures can label new rows with .predict).
 """
@@ -34,7 +35,7 @@ def main(p):
     from sklearn import cluster, mixture
     from sklearn.compose import ColumnTransformer, make_column_selector
     from sklearn.impute import SimpleImputer
-    from sklearn.metrics import silhouette_score
+    from sklearn.metrics import calinski_harabasz_score, davies_bouldin_score, silhouette_score
     from sklearn.pipeline import make_pipeline
     from sklearn.preprocessing import OneHotEncoder, StandardScaler
 
@@ -90,5 +91,8 @@ def main(p):
     with open(os.path.join(out, "model.pkl"), "wb") as f:
         pickle.dump({"prep": prep, "model": best["model"]}, f)
     summary = [{k: v for k, v in t.items() if k not in ("model", "labels")} for t in tried]
-    finish(p, best["silhouette"], "silhouette", method=best["method"], k=best["k"],
+    keep = best["labels"] >= 0
+    finish(p, best["silhouette"], "silhouette", model=os.path.join(out, "model.pkl"), method=best["method"], k=best["k"],
+           davies_bouldin=float(davies_bouldin_score(Z[keep], best["labels"][keep])),  # lower is better
+           calinski_harabasz=float(calinski_harabasz_score(Z[keep], best["labels"][keep])),  # higher is better
            sizes={int(c): int(n) for c, n in zip(*np.unique(best["labels"], return_counts=True))}, tried=summary)

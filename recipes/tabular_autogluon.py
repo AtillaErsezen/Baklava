@@ -9,7 +9,8 @@ Repo: https://github.com/autogluon/autogluon
 Data: a table (csv, tsv, parquet, json, jsonl, xlsx; a file, hf:, openml:, kaggle: or a URL) with a target column; leave out
 ID or leaky columns with drop=[...].
 Score: accuracy (classification) or R² (regression) on a seeded 20% test split.
-Output: outputs/model (TabularPredictor.load(path).predict(df)) and outputs/leaderboard.csv.
+Output: outputs/model (TabularPredictor.load(path).predict(df)) and outputs/leaderboard.csv. Also scores a
+constant guess and a linear model on the same split, for scale.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -39,5 +40,6 @@ def main(p):
     predictor.fit(train, presets=p["presets"], time_limit=p["time_limit"])
     score, metric, more = table_score(kind, test[target], predictor.predict(test.drop(columns=[target])))
     predictor.leaderboard(test, silent=True).to_csv(os.path.join(out, "leaderboard.csv"), index=False)
-    finish(p, score, metric, target=target, kind=kind, best_model=getattr(predictor, "model_best", None),
-           test_rows=len(test), **more)
+    finish(p, score, metric, model=os.path.join(out, "model"), target=target, kind=kind,
+           best_model=getattr(predictor, "model_best", None), test_rows=len(test),
+           baselines=table_baselines(kind, train, test, target), **more)

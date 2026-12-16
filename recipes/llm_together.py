@@ -70,5 +70,5 @@ def main(p):
             t.extractall(model_dir, filter="data")
         os.remove(archive)
         gguf = to_gguf(model_dir, p["gguf"]) if p["gguf"] else None
-    finish(p, None, None, job_id=job.id, output_name=getattr(info, "output_name", None), base_model=p["base_model"],
-           model_dir=model_dir, gguf=gguf, train_rows=len(train))
+    finish(p, None, None, model=model_dir, base_model=p["base_model"], job_id=job.id,
+           output_name=getattr(info, "output_name", None), gguf=gguf, train_rows=len(train))

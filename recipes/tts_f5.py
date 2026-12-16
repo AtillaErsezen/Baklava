@@ -10,6 +10,8 @@ line), a table with audio and text columns, or an hf: audio dataset.
 Score: word error rate of Whisper's transcripts of held-out sentences spoken by the new voice
 (lower is better): it measures intelligibility, not likeness.
 Output: outputs/model.* (checkpoint), outputs/vocab.txt, outputs/reference.wav, outputs/samples/.
+Benchmark (bench): the new voice speaks the 20 Harvard sentences; scored for intelligibility
+(Whisper large-v3 WER), naturalness (UTMOS) and speaker similarity (WavLM), against real recordings.
 Speak with: f5-tts_infer-cli --model F5TTS_v1_Base --ckpt_file <model> --vocab_file <vocab>
 --ref_audio <reference.wav> --ref_text "<its transcript>" --gen_text "..."
 License: code MIT; the pretrained F5-TTS weights are CC-BY-NC (non-commercial), and so is a fine-tune of them.
@@ -58,18 +60,22 @@ def main(p):
     ckpt = shutil.copy(max(ckpts, key=os.path.getmtime), os.path.join(out, "model" + os.path.splitext(ckpts[0])[1]))
     vocab = shutil.copy(os.path.join(data, "vocab.txt"), os.path.join(out, "vocab.txt"))
     ref_audio, ref_text = train[0]
-    shutil.copy(ref_audio, os.path.join(out, "reference" + os.path.splitext(ref_audio)[1]))
+    reference = shutil.copy(ref_audio, os.path.join(out, "reference" + os.path.splitext(ref_audio)[1]))
 
-    samples, wavs = os.path.join(out, "samples"), []
-    for i, (_, text) in enumerate(test):
-        wav = os.path.join(samples, f"{i:03d}.wav")
-        try:
-            run([tool("f5-tts_infer-cli"), "--model", "F5TTS_v1_Base", "--ckpt_file", ckpt, "--vocab_file", vocab,
-                 "--ref_audio", ref_audio, "--ref_text", ref_text, "--gen_text", text,
-                 "--output_dir", samples, "--output_file", os.path.basename(wav)])
-        except subprocess.CalledProcessError as e:
-            log(f"Sample {i} failed: {e}")
-        wavs.append(wav)
-    score = asr_wer(wavs, [t for _, t in test], p["asr_model"])
-    finish(p, score, "wer", higher_is_better=False, checkpoint=ckpt, vocab=vocab, reference_text=ref_text,
-           train_clips=len(train), test_clips=len(test))
+    held_out = [(t, os.path.join(out, "samples", f"{i:03d}.wav")) for i, (_, t) in enumerate(test)]
+    harvard = [(t, os.path.join(out, "bench", "harvard", f"{i:02d}.wav")) for i, t in enumerate(HARVARD)] if p.get("bench") else []
+    for _, wav in held_out + harvard:
+        os.makedirs(os.path.dirname(wav), exist_ok=True)
+    with open(os.path.join(out, "speak.json"), "w") as f:
+        json.dump(held_out + harvard, f)
+    script = os.path.join(out, "speak.py")  # a fresh process can import the package installed above
+    with open(script, "w") as f:
+        f.write("import json, sys\nfrom f5_tts.api import F5TTS\n"
+                f"tts = F5TTS(model='F5TTS_v1_Base', ckpt_file={ckpt!r}, vocab_file={vocab!r})\n"
+                "for text, wav in json.load(open(sys.argv[1])):\n"
+                f"    tts.infer(ref_file={ref_audio!r}, ref_text={ref_text!r}, gen_text=text, file_wave=wav)\n")
+    run([sys.executable, script, os.path.join(out, "speak.json")])
+    score = asr_wer([w for _, w in held_out], [t for t, _ in held_out], p["asr_model"])
+    finish(p, score, "wer", higher_is_better=False, model=ckpt, vocab=vocab, reference=reference,
+           reference_text=ref_text, train_clips=len(train), test_clips=len(test),
+           real_samples=[a for a, _ in test], bench_samples=[{"text": t, "wav": w} for t, w in harvard])

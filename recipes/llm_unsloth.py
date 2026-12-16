@@ -11,6 +11,7 @@ response columns.
 Score: word-overlap F1 of the model's answers to held-out prompts (10% of rows, at most 200).
 Output: outputs/lora (adapter), outputs/merged (16-bit model), and a .gguf file with a Modelfile:
 `ollama create my-model -f Modelfile` in the folder that holds them.
+Benchmark (bench): EleutherAI lm-evaluation-harness, this model against its base model.
 License: Apache-2.0 (the optional Unsloth Studio UI is AGPL-3.0); the model keeps its base licence.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
@@ -81,5 +82,5 @@ def main(p):
                     f.write(f"FROM ./{os.path.basename(gguf)}\n")
         except Exception as e:  # llama.cpp has to build; the merged model is still complete without it
             log(f"GGUF export failed: {e}")
-    finish(p, score, "token_f1", base_model=p["base_model"], train_rows=len(train), test_rows=len(f1), gguf=gguf,
-           merged=os.path.join(out, "merged"))
+    finish(p, score, "token_f1", model=os.path.join(out, "merged"), base_model=p["base_model"], train_rows=len(train),
+           test_rows=len(f1), gguf=gguf)

@@ -56,4 +56,5 @@ def main(p):
     output = training.output or {}
     files = [download(v, os.path.join(out, re.sub(r"[^\w.-]", "_", v.split("?")[0].split("/")[-1])))
              for v in output.values() if isinstance(v, str) and v.startswith("http")]
-    finish(p, None, None, images=n, training_id=training.id, version=output.get("version"), files=files)
+    finish(p, None, None, model=files[0] if files else None, files=files, images=n, training_id=training.id,
+           version=output.get("version"))

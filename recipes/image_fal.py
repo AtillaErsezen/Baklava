@@ -45,4 +45,4 @@ def main(p):
     lora = download(result["diffusers_lora_file"]["url"], os.path.join(out, "lora.safetensors"))
     if result.get("config_file"):
         download(result["config_file"]["url"], os.path.join(out, "config.json"))
-    finish(p, None, None, images=n, endpoint=p["endpoint"], lora=lora)
+    finish(p, None, None, model=lora, images=n, endpoint=p["endpoint"])

@@ -342,6 +342,92 @@ def test_factory_local_run():
         assert os.path.exists(os.path.join(tmp, "cluster", "c1-cluster_sklearn", "outputs", "clusters.csv"))
 
 
+def test_bench_ship_report():
+    import shutil
+    import tempfile
+
+    import factory
+
+    bl = factory.bench_lib
+    registry = factory.recipes()
+    with tempfile.TemporaryDirectory() as tmp:
+        # lm-evaluation-harness results: one headline metric per task, stderr ignored
+        os.makedirs(os.path.join(tmp, "lm", "model"))
+        with open(os.path.join(tmp, "lm", "model", "results_2026.json"), "w") as f:
+            json.dump({"results": {"hellaswag": {"alias": "hellaswag", "acc,none": 0.41, "acc_stderr,none": 0.01,
+                                                 "acc_norm,none": 0.52}, "gsm8k": {"exact_match,strict-match": 0.3}}}, f)
+        assert bl.harness_results(os.path.join(tmp, "lm")) == {"hellaswag": ("acc_norm", 0.52), "gsm8k": ("exact_match", 0.3)}
+
+        # a finished two-candidate run with a benchmark, baselines and a winner
+        run_dir = os.path.join(tmp, "run")
+        args = SimpleNamespace(data="data/chats.jsonl", push_to_hub=None, max_rows=None, allow_paid=False, bench="quick")
+        cands = factory.plan("llm", [("llm_unsloth", {"base_model": m}) for m in ("unsloth/Qwen3-1.7B", "x/y")], args, registry)
+        factory.journal(run_dir, "train", target="local", data="data/chats.jsonl", task="llm", bench="quick",
+                        candidates=[{"name": c["name"], "recipe": "llm_unsloth", "changed": factory._changed(c["recipe"], c["params"])}
+                                    for c in cands])
+        folders = factory.write_jobs(cands, run_dir, "data/chats.jsonl")
+        job = open(os.path.join(folders[0], "job.py")).read()
+        assert "after(PARAMS)" in job and "from _common import" not in job and "def ship_hub(" in job
+        for folder, score in zip(folders, (0.61, 0.43)):
+            os.makedirs(os.path.join(folder, "outputs", "merged"))
+            open(os.path.join(folder, "outputs", "merged", "model.gguf"), "w").write("gguf")
+            open(os.path.join(folder, "outputs", "merged", "Modelfile"), "w").write("FROM ./model.gguf\n")
+            result = {"recipe": "llm_unsloth", "name": os.path.basename(folder), "score": score, "metric": "token_f1",
+                      "higher_is_better": True, "model": os.path.join(folder, "outputs", "merged"),
+                      "base_model": "unsloth/Qwen3-1.7B",
+                      "bench": {"suite": "quick", "note": "lm-evaluation-harness", "rows": [
+                          bl.bench_row("hellaswag", "acc_norm", 0.52, 0.55, "base model"),
+                          bl.bench_row("arc_easy", "acc", 0.70, 0.66, "base model")]}}
+            json.dump(result, open(os.path.join(folder, "outputs", "result.json"), "w"))
+        open(os.path.join(folders[1], "job.log"), "w").write("boom </script><b>x</b>")
+        os.remove(os.path.join(folders[1], "outputs", "result.json"))  # the second one failed
+        md = factory.write_report(run_dir)
+        assert "## What was done" in md and "## Benchmarks" in md and "| hellaswag | acc_norm | 0.5200 | base model | 0.5500 | -0.0300 (worse) |" in md
+        assert "**Winner: c1-llm_unsloth**" in md and "## Use the model" in md and "## Licences" in md
+        page = open(os.path.join(run_dir, "report.html")).read()
+        assert "Copy Markdown" in page and "Download .md" in page and "</script><b>" not in page  # text cannot end the script
+
+        # the model card carries the benchmarks as model-index metadata
+        winner = factory.run_results(run_dir)[1]
+        card = bl.model_card({**factory.job_params(folders[0]), "data": "hf:org/chats"}, winner, "me/model",
+                             registry["llm_unsloth"], registry["llm_unsloth"]["doc"])
+        assert 'base_model: "unsloth/Qwen3-1.7B"' in card and 'datasets: ["org/chats"]' in card
+        assert 'task: {type: "text-generation"}' in card and "value: 0.52" in card and "## Use it" in card
+
+        # shipping, dry run: the commands, recorded in the journal and the report; nothing changes
+        shipped = factory.ship(run_dir, ["github:me/models", "ollama:me/chat", "hf:me/chat"], dry_run=True)
+        assert shipped[0]["commands"][-1].startswith("gh release create c1-llm-unsloth-run ")
+        assert "--notes-file" in shipped[0]["commands"][-1]
+        assert shipped[1]["commands"] == [f"ollama create me/chat -f {os.path.join(folders[0], 'outputs', 'merged', 'Modelfile')}",
+                                          "ollama push me/chat"]
+        assert "shipped" not in json.load(open(os.path.join(folders[0], "outputs", "result.json")))
+        assert "→ github:me/models: dry run, nothing sent" in open(os.path.join(run_dir, "REPORT.md")).read()
+        try:
+            factory.ship(run_dir, ["dropbox:me"], dry_run=True)
+            raise AssertionError("an unknown destination must be refused")
+        except SystemExit:
+            pass
+
+        path = os.environ["PATH"]
+        os.environ["PATH"] = tmp  # no clipboard tool reachable
+        try:
+            assert factory.copy_to_clipboard("x") is None
+        finally:
+            os.environ["PATH"] = path
+        shutil.rmtree(run_dir)
+
+        # a real job with --bench: the step after training runs and the report shows the baselines
+        args = SimpleNamespace(data="data/churn.csv", push_to_hub=None, max_rows=None, allow_paid=False, bench="quick",
+                               launch=False, parallel=None, force=False)
+        cands = factory.plan("tabular", [("tabular_flaml", {"target": "Churn", "drop": ["customer_id", "refund_issued"],
+                                                            "time_budget": 5, "estimators": ["lgbm"]})], args, registry)
+        results = factory.execute(cands, "local", args, os.path.join(tmp, "flaml"))
+        assert results[0]["ok"] and set(results[0]["baselines"]) == {"constant guess", "linear model"}, results
+        assert results[0]["bench"]["rows"] == [] and "baselines" in results[0]["bench"]["note"]
+        report_md = open(os.path.join(tmp, "flaml", "REPORT.md")).read()
+        assert "### Baselines for c1-tabular_flaml" in report_md and "| constant guess |" in report_md
+
+
 if __name__ == "__main__":
     for name, fn in list(globals().items()):
         if name.startswith("test_"):

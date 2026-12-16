@@ -10,6 +10,8 @@ Data: one speaker's audio clips with transcripts (same sources as tts_f5).
 Score: word error rate of Whisper's transcripts of held-out sentences spoken by the new voice (lower is better).
 Output: outputs/<name>.onnx and outputs/<name>.onnx.json. Speak with:
 `python -m piper_tts -m outputs/<name>.onnx -f out.wav -- "Hello"` (pip install piper-tts).
+Benchmark (bench): the new voice speaks the 20 Harvard sentences; scored for intelligibility,
+naturalness (UTMOS) and speaker similarity (WavLM), against real recordings.
 License: GPL-3.0 code; the base checkpoint has its own licence (MODEL_CARD on rhasspy/piper-checkpoints).
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
@@ -60,15 +62,16 @@ def main(p):
     run([sys.executable, "-m", "piper_tts.train.export_onnx", "--checkpoint", max(ckpts, key=os.path.getmtime),
          "--output-file", onnx])
 
-    wavs = []
-    for i, (_, text) in enumerate(test):
-        wav = os.path.join(out, "samples", f"{i:03d}.wav")
+    held_out = [(t, os.path.join(out, "samples", f"{i:03d}.wav")) for i, (_, t) in enumerate(test)]
+    harvard = [(t, os.path.join(out, "bench", "harvard", f"{i:02d}.wav")) for i, t in enumerate(HARVARD)] if p.get("bench") else []
+    for text, wav in held_out + harvard:
         os.makedirs(os.path.dirname(wav), exist_ok=True)
         try:
             run([sys.executable, "-m", "piper_tts", "-m", onnx, "-f", wav, "--", text])
         except subprocess.CalledProcessError as e:
-            log(f"Sample {i} failed: {e}")
-        wavs.append(wav)
-    score = asr_wer(wavs, [t for _, t in test], p["asr_model"])
-    finish(p, score, "wer", higher_is_better=False, voice=onnx, config=config, train_clips=len(train),
-           test_clips=len(test))
+            log(f"Could not speak {text!r}: {e}")
+    score = asr_wer([w for _, w in held_out], [t for t, _ in held_out], p["asr_model"])
+    reference = shutil.copy(train[0][0], os.path.join(out, "reference" + os.path.splitext(train[0][0])[1]))
+    finish(p, score, "wer", higher_is_better=False, model=onnx, config=config, reference=reference,
+           train_clips=len(train), test_clips=len(test), real_samples=[a for a, _ in test],
+           bench_samples=[{"text": t, "wav": w} for t, w in harvard])

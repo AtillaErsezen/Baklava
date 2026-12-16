@@ -11,6 +11,7 @@ chosen and rejected columns train DPO instead of SFT.
 Score: word-overlap F1 of the merged model's answers to held-out prompts (against "chosen" for DPO).
 Output: outputs/merged (Hugging Face model; LLaMA-Factory writes an Ollama Modelfile into it),
 outputs/lora, and outputs/merged/model.gguf when gguf is set (q8_0, f16 or bf16).
+Benchmark (bench): EleutherAI lm-evaluation-harness, this model against its base model.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -92,5 +93,5 @@ def main(p):
         gen = model.generate(**enc, max_new_tokens=p["max_new_tokens"], do_sample=False)
         f1.append(token_f1(tok.decode(gen[0][enc["input_ids"].shape[1]:], skip_special_tokens=True), reference))
     gguf = to_gguf(merged, p["gguf"]) if p["gguf"] else None
-    finish(p, sum(f1) / len(f1), "token_f1", method="dpo" if dpo else "sft", base_model=p["base_model"],
-           train_rows=len(train), test_rows=len(f1), merged=merged, gguf=gguf)
+    finish(p, sum(f1) / len(f1), "token_f1", model=merged, base_model=p["base_model"], method="dpo" if dpo else "sft",
+           train_rows=len(train), test_rows=len(f1), gguf=gguf)

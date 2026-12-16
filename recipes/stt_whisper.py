@@ -10,6 +10,7 @@ Data: audio clips with transcripts: a folder with metadata.csv ("file|text" per 
 with audio and text columns, or an hf: audio dataset.
 Score: word error rate on held-out clips (10%, at most 200; lower is better).
 Output: outputs/model (Transformers) and outputs/faster-whisper (CTranslate2, for faster-whisper and WhisperX).
+Benchmark (bench): word error rate on the Open ASR Leaderboard's English test sets, against the base model.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
 
@@ -85,5 +86,5 @@ def main(p):
             ct2 = os.path.join(out, "faster-whisper")
         except (OSError, subprocess.CalledProcessError) as e:
             log(f"faster-whisper export failed: {e}")
-    finish(p, score, "wer", higher_is_better=False, base_model=p["base_model"], train_clips=len(train),
-           test_clips=len(test), model_dir=model_dir, faster_whisper=ct2)
+    finish(p, score, "wer", higher_is_better=False, model=model_dir, base_model=p["base_model"], train_clips=len(train),
+           test_clips=len(test), faster_whisper=ct2)

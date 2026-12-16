@@ -13,6 +13,13 @@ the one with the best test score, or exports the jobs for another platform.
 
 Targets: local (run now), script, notebook (Colab/Jupyter), kaggle, skypilot (AWS, GCP, Azure,
 Kubernetes, RunPod, Lambda, Vast, ...), modal, hf-jobs.
+
+Then benchmark, ship and report:
+
+  uv run factory.py run llm_unsloth --data chats.jsonl --bench quick --ship hf:me/my-model --ship ollama:me/my-model
+  uv run factory.py bench --model Qwen/Qwen3-1.7B --task llm --suite math --target kaggle
+  uv run factory.py ship runs/<run_id> --to github:me/models
+  uv run factory.py report runs/<run_id> --copy
 """
 import argparse
 import ast
@@ -23,6 +30,8 @@ import os
 import pprint
 import re
 import shlex
+import shutil
+import subprocess
 import sys
 import time
 import tomllib
@@ -33,12 +42,14 @@ import uuid
 ROOT = os.path.dirname(os.path.abspath(__file__))
 RECIPES = os.path.join(ROOT, "recipes")
 sys.path.insert(0, RECIPES)
+import _bench as bench_lib  # noqa: E402
 import _common as common  # noqa: E402
 import agent  # noqa: E402  (the agent loop, event stream and saving)
 
 IMPORT = "from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here"
+BENCH_IMPORT = "from _common import *  # noqa: F403 -- for imports from factory.py; dropped when pasted into a job"
 TARGETS = ("local", "script", "notebook", "kaggle", "skypilot", "modal", "hf-jobs")
-SHARED = {"data", "name", "recipe", "task", "max_rows", "push_to_hub", "out"}  # params every job accepts
+SHARED = {"data", "name", "recipe", "task", "max_rows", "push_to_hub", "out", "bench", "bench_base"}  # every job takes these
 EMBED_LIMIT = 5 * 2 ** 20  # local data files up to this size travel inside exported notebooks
 GPUS = {  # a recipe's GPU class -> the name each platform uses (smallest that fits the defaults)
     "T4": {"skypilot": "{T4: 1, L4: 1, A10G: 1}", "modal": "T4", "hf-jobs": "t4-small"},
@@ -85,17 +96,20 @@ def recipes():
 
 
 def render(recipe, params):
-    """One runnable script: the recipe (with its inline-dependency header for `uv run`), the
-    shared helpers pasted in, and the parameters."""
+    """One runnable script: the recipe (with its inline-dependency header for `uv run`), the shared
+    and benchmark helpers pasted in, and the parameters. After training it benchmarks and ships."""
     with open(os.path.join(RECIPES, "_common.py"), encoding="utf-8") as f:
-        helpers = f.read().rstrip() + "\n"
+        helpers = f.read().rstrip() + "\n\n\n"
+    with open(os.path.join(RECIPES, "_bench.py"), encoding="utf-8") as f:
+        helpers += f.read().replace(BENCH_IMPORT + "\n", "").rstrip() + "\n"
     if IMPORT not in recipe["source"]:
         raise SystemExit(f"{recipe['path']} must contain the line: {IMPORT}")
     return (recipe["source"].replace(IMPORT, helpers).rstrip() + "\n\n\nPARAMS = "
             + pprint.pformat(params, sort_dicts=False, width=110)
             + '\n\nif __name__ == "__main__":\n'
               '    PARAMS["data"] = os.environ.get("FACTORY_DATA") or PARAMS["data"]  # notebooks can repoint the data\n'
-              "    main(PARAMS)\n")
+              "    main(PARAMS)\n"
+              "    after(PARAMS)  # benchmark (bench) and push to the Hugging Face Hub (push_to_hub)\n")
 
 
 def parse_value(text):
@@ -106,13 +120,13 @@ def parse_value(text):
         return text
 
 
-def make_params(recipe, cand_name, data, task, overrides, push_to_hub=None, max_rows=None):
+def make_params(recipe, cand_name, data, task, overrides, push_to_hub=None, max_rows=None, bench=None):
     """The job's PARAMS: the recipe defaults, the shared keys and the overrides (checked)."""
     unknown = set(overrides) - set(recipe["params"]) - SHARED
     if unknown:
         raise SystemExit(f"{recipe['name']} has no parameter {sorted(unknown)}. It takes: {sorted(recipe['params'])}")
     return {**recipe["params"], "recipe": recipe["name"], "name": cand_name, "data": data, "task": task,
-            "max_rows": max_rows, "push_to_hub": push_to_hub, **overrides}
+            "max_rows": max_rows, "push_to_hub": push_to_hub, "bench": bench, **overrides}
 
 
 # ------------------------------------------------------------------ data profiling (cheap, for choosing a task)
@@ -281,8 +295,8 @@ def _slug(text):
 
 
 def _local_data(data):
-    """Absolute path for local data, None for remote sources (hf:, kaggle:, openml:, URLs)."""
-    return None if re.match(r"^(hf|kaggle|openml):|^https?://", data) else os.path.abspath(data)
+    """Absolute path for local data, None for remote sources (hf:, kaggle:, openml:, URLs) or none."""
+    return None if not data or re.match(r"^(hf|kaggle|openml):|^https?://", data) else os.path.abspath(data)
 
 
 def write_jobs(cands, run_dir, data):
@@ -508,6 +522,10 @@ def execute(cands, target, args, run_dir):
     os.makedirs(run_dir, exist_ok=True)
     source = cands[0]["params"]["data"]
     local = _local_data(source)  # read before the params point at the platform's copy
+    journal(run_dir, "train", target=target, data=source, task=cands[0]["params"]["task"],
+            bench=cands[0]["params"].get("bench"),
+            candidates=[{"name": c["name"], "recipe": c["recipe"]["name"], "changed": _changed(c["recipe"], c["params"])}
+                        for c in cands])
     for c in cands:
         c["params"]["data"] = remote_data(target, source)
     if target == "local":
@@ -521,7 +539,8 @@ def execute(cands, target, args, run_dir):
         folders = write_jobs(cands, run_dir, cands[0]["params"]["data"])
         common.log(f"Running {len(folders)} candidate(s) in {run_dir}")
         results = common.run_jobs(folders, args.parallel)
-        report(results, run_dir)
+        leaderboard(results, run_dir)
+        write_report(run_dir)
         return results
     if target in ("notebook", "kaggle"):
         lines = export_notebook(cands, run_dir, source, args.kaggle_user, kaggle=target == "kaggle")
@@ -537,12 +556,14 @@ def execute(cands, target, args, run_dir):
             lines = exporter(cands, run_dir, folders, local)
             launch = ["bash", os.path.join(run_dir, "launch.sh")]
     print("\n".join(lines))
+    write_report(run_dir)
     if args.launch and launch:
         common.run(launch)
+        journal(run_dir, "launch", target=target, command=shlex.join(launch))
     return []
 
 
-def report(results, run_dir):
+def leaderboard(results, run_dir):
     """Print the leaderboard and the winner; write summary.json."""
     winner = common.pick_winner(results)
     print("\nLeaderboard")
@@ -576,7 +597,369 @@ def compare(run_dir):
                             "error": "no outputs/result.json yet (copy the outputs back first)"})
     if not results:
         raise SystemExit(f"No candidates found in {run_dir}")
-    return report(results, run_dir)
+    winner = leaderboard(results, run_dir)
+    journal(run_dir, "compare", winner=winner and winner.get("name"))
+    write_report(run_dir)
+    return winner
+
+
+# ------------------------------------------------------------------ journal, report, shipping, benchmarking later
+
+def journal(run_dir, step, **info):
+    """Append one step (train, launch, compare, bench, ship) to the run's journal.jsonl; the report
+    is written from it."""
+    os.makedirs(run_dir, exist_ok=True)
+    entry = {"time": time.strftime("%Y-%m-%d %H:%M"), "step": step,
+             "command": shlex.join(["uv", "run", "factory.py", *sys.argv[1:]]), **info}
+    with open(os.path.join(run_dir, "journal.jsonl"), "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry, default=str) + "\n")
+
+
+def _changed(recipe, params):
+    """The settings that differ from the recipe's defaults."""
+    return {k: v for k, v in params.items() if k in recipe["params"] and v != recipe["params"][k]}
+
+
+def job_params(folder):
+    """PARAMS of a written job.py."""
+    with open(os.path.join(folder, "job.py"), encoding="utf-8") as f:
+        tree = ast.parse(f.read())
+    return next(ast.literal_eval(n.value) for n in tree.body
+                if isinstance(n, ast.Assign) and getattr(n.targets[0], "id", None) == "PARAMS")
+
+
+def run_results(run_dir):
+    """(results, winner) of a run: every candidate folder's outputs/result.json (or why it has none),
+    and the winner named in summary.json, else the best comparable score."""
+    results = []
+    for folder in sorted(glob.glob(os.path.join(run_dir, "*", "job.py"))):
+        folder = os.path.dirname(folder)
+        path, log_path = os.path.join(folder, "outputs", "result.json"), os.path.join(folder, "job.log")
+        if os.path.exists(path):
+            with open(path) as f:
+                results.append({**json.load(f), "ok": True, "folder": folder})
+        else:
+            error = open(log_path, errors="replace").read()[-1500:] if os.path.exists(log_path) else "not run here"
+            results.append({"ok": False, "folder": folder, "name": os.path.basename(folder), "error": error})
+    winner = None
+    if os.path.exists(os.path.join(run_dir, "summary.json")):
+        with open(os.path.join(run_dir, "summary.json")) as f:
+            named = (json.load(f).get("winner") or {}).get("name")
+        winner = next((r for r in results if r.get("ok") and r.get("name") == named), None)
+    return results, winner or common.pick_winner(results)
+
+
+def _cell(value):
+    text = json.dumps(value, default=str) if isinstance(value, (dict, list)) else str(value)
+    return text.replace("|", "\\|").replace("\n", " ")
+
+
+def _num(value):
+    return "–" if value is None else (f"{value:.4f}" if isinstance(value, float) else str(value))
+
+
+EXTRA_METRICS = ("f1_macro", "rmse", "davies_bouldin", "calinski_harabasz")  # shown next to the main score
+STEPS = {
+    "train": lambda s: (f"Wrote {len(s['candidates'])} candidate job(s) "
+                        f"({', '.join(sorted({c['recipe'] for c in s['candidates']}))}) for {s['target']}"
+                        + (f", with the {s['bench']} benchmark" if s.get("bench") else "")
+                        + (" and ran them here" if s["target"] == "local" else "")),
+    "launch": lambda s: f"Started the jobs on {s['target']}",
+    "compare": lambda s: f"Collected the results; winner: {s.get('winner') or 'none'}",
+    "bench": lambda s: f"Benchmarked {s.get('candidate')} ({s.get('suite')}); results in {s.get('bench_run')}",
+    "ship": lambda s: f"Shipped {s.get('candidate')} to {s['to']}" + (" (dry run)" if s.get("dry_run") else f": {s.get('url')}"),
+}
+
+
+def build_report(run_dir):
+    """The Markdown report of everything done in a run: steps and commands, data, candidates and
+    their scores, the winner, baselines, benchmarks, where it was shipped, how to use and
+    reproduce it, and licences."""
+    registry = recipes()
+    steps = []
+    if os.path.exists(os.path.join(run_dir, "journal.jsonl")):
+        with open(os.path.join(run_dir, "journal.jsonl"), encoding="utf-8") as f:
+            steps = [json.loads(line) for line in f if line.strip()]
+    results, winner = run_results(run_dir)
+    train = next((s for s in steps if s["step"] == "train"), {})
+    lines = [f"# AI Factory report: {os.path.basename(os.path.abspath(run_dir))}", "",
+             f"Data: `{train.get('data') or '–'}` · task: {train.get('task') or '–'} · where it ran: {train.get('target') or '–'}"]
+    if steps:
+        lines += ["", "## What was done", ""]
+        lines += [f"{i}. {s['time']}: {STEPS.get(s['step'], lambda s: s['step'])(s)}.  \n   `{s['command']}`"
+                  for i, s in enumerate(steps, 1)]
+    if results:
+        lines += ["", "## Candidates", "", "| Candidate | Recipe | Wraps | Settings changed | Score | Status |",
+                  "|---|---|---|---|---|---|"]
+        changed = {c["name"]: c["changed"] for s in steps if s["step"] == "train" for c in s["candidates"]}
+        for r in results:
+            name = r.get("name") or os.path.basename(r["folder"])
+            recipe = registry.get(r.get("recipe") or job_params(r["folder"]).get("recipe"), {})
+            score = f"{r.get('metric')} = {_num(r.get('score'))}" if r.get("score") is not None else "no test score"
+            score += "".join(f"; {k} = {_num(r[k])}" for k in EXTRA_METRICS if r.get(k) is not None)
+            status = ("winner" if r is winner else "done") if r.get("ok") else "failed or not run"
+            lines.append(f"| {name} | `{recipe.get('name', '?')}` | {recipe.get('repo', '')} | {_cell(changed[name]) if changed.get(name) else '–'} "
+                         f"| {score if r.get('ok') else '–'} | {status} |")
+        if winner:
+            better = "higher" if winner.get("higher_is_better", True) else "lower"
+            lines += ["", f"**Winner: {winner['name']}**, {winner['metric']} {_num(winner['score'])} "
+                          f"({better} is better). Its files: `{os.path.join(winner['folder'], 'outputs')}`."]
+        for r in results:
+            if not r.get("ok") and r.get("error") != "not run here":
+                lines += ["", f"{r['name']} failed. End of its log:", "", "```", r["error"][-600:].strip(), "```"]
+    for r in results:
+        if r.get("baselines"):
+            lines += ["", f"### Baselines for {r['name']}", "", f"| Model | {r['metric']} |", "|---|---|",
+                      f"| {r['name']} | {_num(r['score'])} |"] + [f"| {k} | {_num(v)} |" for k, v in r["baselines"].items()]
+    benched = [r for r in results if r.get("bench")]
+    if benched:
+        lines += ["", "## Benchmarks"]
+        for r in benched:
+            b = r["bench"]
+            lines += ["", f"### {r['name']}: {b.get('suite')}", ""]
+            if b.get("error"):
+                lines.append(f"The benchmark failed: `{b['error']}`")
+                continue
+            lines += [b.get("note") or "", ""] if b.get("note") else []
+            if b.get("rows"):
+                lines += ["| Benchmark | Metric | This model | Compared with | Their value | Change |", "|---|---|---|---|---|---|"]
+                for x in b["rows"]:
+                    change = ""
+                    if x.get("other") is not None and x.get("value") is not None:
+                        delta = x["value"] - x["other"]
+                        good = delta >= 0 if x.get("higher_is_better", True) else delta <= 0
+                        change = f"{delta:+.4f} ({'better' if good else 'worse'})" if delta else "same"
+                    lines.append(f"| {_cell(x['benchmark'])} | {x['metric']} | {_num(x.get('value'))} | "
+                                 f"{x.get('other_label') or '–'} | {_num(x.get('other'))} | {change or '–'} |")
+    shipped = [s for s in steps if s["step"] == "ship"]
+    in_job = [(r["name"], s) for r in results for s in r.get("shipped") or [] if s.get("to") == "hf"]
+    if shipped or in_job:
+        lines += ["", "## Shipped", ""]
+        lines += [f"- {s['candidate']} → {s['to']}: " + ("dry run, nothing sent" if s.get("dry_run") else str(s.get("url")))
+                  for s in shipped]
+        lines += [f"- {name} → Hugging Face (pushed by the job): {s['url']}" for name, s in in_job]
+    if winner:
+        recipe = registry.get(winner.get("recipe"), {})
+        doc = recipe.get("doc") or ""
+        output = re.search(r"Output:(.*?)(?:\n[A-Z][\w ()]+:|\Z)", doc, re.S)
+        lines += ["", "## Use the model", "", f"Model: `{winner.get('model') or os.path.join(winner['folder'], 'outputs')}`"]
+        if output:
+            lines += ["", " ".join(output.group(1).split())]
+    if results:
+        lines += ["", "## Reproduce", "", "Every candidate is one self-contained script; its dependencies are listed at its top.", ""]
+        lines += [f"- `cd {r['folder']} && uv run job.py`" for r in results]
+        used = sorted({r.get("recipe") or job_params(r["folder"]).get("recipe") for r in results})
+        lines += ["", "## Licences", ""]
+        lines += [f"- `{n}`: {registry.get(n, {}).get('license', '?')}. {registry.get(n, {}).get('repo', '')}" for n in used]
+        lines += ["- A fine-tuned model also keeps the licence of the model it started from."]
+    lines += ["", "Scores are comparable only within one metric and one held-out split; benchmark rows marked with a "
+                  "limit used that many examples per task."]
+    return "\n".join(lines) + "\n"
+
+
+REPORT_PAGE = r"""<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AI Factory report</title>
+<style>
+:root{--bg:#fbfbf8;--fg:#1d1f1c;--muted:#5d625a;--line:#d9dcd3;--accent:#2f6f4e;--code:#eef0ea}
+@media (prefers-color-scheme:dark){:root{--bg:#161815;--fg:#e8eae4;--muted:#a4aa9e;--line:#343832;--accent:#8fd1a8;--code:#22251f}}
+*{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--fg);font:15px/1.55 system-ui,-apple-system,"Segoe UI",sans-serif}
+header{position:sticky;top:0;display:flex;gap:10px;align-items:center;padding:12px 20px;background:var(--bg);border-bottom:1px solid var(--line)}
+header strong{flex:1}button{font:inherit;font-weight:600;padding:7px 14px;border-radius:6px;border:1px solid var(--accent);background:var(--accent);color:var(--bg);cursor:pointer}
+button.alt{background:transparent;color:var(--fg);border-color:var(--line)}main{max-width:980px;margin:0 auto;padding:8px 20px 60px}
+h1{font-size:1.6rem}h2{margin-top:2rem;border-bottom:1px solid var(--line);padding-bottom:4px}table{border-collapse:collapse;width:100%;margin:10px 0;display:block;overflow-x:auto}
+th,td{text-align:left;padding:6px 10px;border-bottom:1px solid var(--line);vertical-align:top}th{color:var(--muted);font-weight:600}
+code,pre{font-family:ui-monospace,Menlo,Consolas,monospace;font-size:.9em;background:var(--code);border-radius:4px}code{padding:1px 4px}pre{padding:10px;overflow-x:auto}
+a{color:var(--accent)}#status{color:var(--muted);font-size:.9em}:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+</style></head><body>
+<header><strong>AI Factory report</strong><span id="status" role="status" aria-live="polite"></span>
+<button id="copy" type="button">Copy Markdown</button><button id="save" class="alt" type="button">Download .md</button></header>
+<main id="doc"></main>
+<script>
+const MD = __MARKDOWN__;
+const esc = s => s.replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const inline = s => esc(s).replace(/`([^`]+)`/g, "<code>$1</code>").replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
+  .replace(/\[([^\]]+)\]\((https?:[^)\s]+)\)/g, '<a href="$2">$1</a>').replace(/(^|[\s(])(https?:\/\/[^\s<)|]+)/g, '$1<a href="$2">$2</a>');
+function render(md) {
+  const out = [], lines = md.split("\n");
+  for (let i = 0; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.startsWith("```")) { const code = []; while (++i < lines.length && !lines[i].startsWith("```")) code.push(esc(lines[i])); out.push("<pre><code>" + code.join("\n") + "</code></pre>"); }
+    else if (/^#{1,3} /.test(l)) { const n = l.match(/^#+/)[0].length; out.push(`<h${n}>${inline(l.slice(n + 1))}</h${n}>`); }
+    else if (l.startsWith("|")) { const rows = []; for (; i < lines.length && lines[i].startsWith("|"); i++) rows.push(lines[i]); i--;
+      const cells = r => r.slice(1, -1).split(/(?<!\\)\|/).map(c => inline(c.trim().replace(/\\\|/g, "|")));
+      out.push("<table><thead><tr>" + cells(rows[0]).map(c => `<th>${c}</th>`).join("") + "</tr></thead><tbody>" +
+        rows.slice(2).map(r => "<tr>" + cells(r).map(c => `<td>${c}</td>`).join("") + "</tr>").join("") + "</tbody></table>"); }
+    else if (/^(\d+\.|-) /.test(l)) { const ordered = /^\d/.test(l), items = [];
+      for (; i < lines.length && (/^(\d+\.|-) /.test(lines[i]) || /^   \S/.test(lines[i])); i++)
+        /^   \S/.test(lines[i]) ? items[items.length - 1] += "<br>" + inline(lines[i].trim()) : items.push(inline(lines[i].replace(/^(\d+\.|-) /, "").replace(/ {2}$/, "")));
+      i--; out.push(`<${ordered ? "ol" : "ul"}>` + items.map(x => `<li>${x}</li>`).join("") + `</${ordered ? "ol" : "ul"}>`); }
+    else if (l.trim()) out.push(`<p>${inline(l)}</p>`);
+  }
+  return out.join("\n");
+}
+document.getElementById("doc").innerHTML = render(MD);
+const status = t => { document.getElementById("status").textContent = t; setTimeout(() => document.getElementById("status").textContent = "", 2500); };
+document.getElementById("copy").onclick = async () => {
+  try { await navigator.clipboard.writeText(MD); status("Copied"); }
+  catch { const t = document.createElement("textarea"); t.value = MD; document.body.append(t); t.select();
+          status(document.execCommand("copy") ? "Copied" : "Copy failed: select the text and copy it"); t.remove(); }
+};
+document.getElementById("save").onclick = () => {
+  const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob([MD], {type: "text/markdown"}));
+  a.download = "REPORT.md"; a.click(); URL.revokeObjectURL(a.href);
+};
+</script></body></html>
+"""
+
+
+def copy_to_clipboard(text):
+    """Copy text with the first clipboard tool found; returns the tool's name, or None."""
+    for cmd in (["wl-copy"], ["xclip", "-selection", "clipboard"], ["xsel", "--clipboard", "--input"], ["pbcopy"],
+                ["clip.exe"], ["clip"]):
+        if shutil.which(cmd[0]):
+            try:
+                subprocess.run(cmd, input=text.encode(), check=True, timeout=10)
+                return cmd[0]
+            except (OSError, subprocess.SubprocessError):
+                continue
+    return None
+
+
+def write_report(run_dir, out=None, copy=False):
+    """Write REPORT.md and report.html (a page with Copy and Download buttons) into the run folder;
+    optionally also to `out` and to the clipboard. Returns the Markdown."""
+    md = build_report(run_dir)
+    with open(os.path.join(run_dir, "REPORT.md"), "w", encoding="utf-8") as f:
+        f.write(md)
+    with open(os.path.join(run_dir, "report.html"), "w", encoding="utf-8") as f:
+        f.write(REPORT_PAGE.replace("__MARKDOWN__", json.dumps(md).replace("</", "<\\/")))
+    if out:
+        with open(out, "w", encoding="utf-8") as f:
+            f.write(md)
+    if copy:
+        used = copy_to_clipboard(md)
+        print(f"Report copied to the clipboard with {used}." if used else
+              "No clipboard tool found (wl-copy, xclip, xsel, pbcopy or clip); open report.html and use its Copy button.")
+    return md
+
+
+def ship(run_dir, dests, candidate=None, public=False, dry_run=False):
+    """Ship a run's winner (or the named candidate) to each destination:
+    hf:<user>/<repo>      a Hugging Face model repo with a model card (benchmarks in its model-index);
+    github:<owner>/<repo> a GitHub release: the model zipped, result.json, and the report as release notes;
+    ollama:<name>         `ollama create` from the GGUF export, and `ollama push` when the name has a namespace.
+    Private by default. With dry_run nothing is sent; the commands are returned and recorded."""
+    results, winner = run_results(run_dir)
+    pick = next((r for r in results if r.get("name") == candidate), None) if candidate else winner
+    if not pick or not pick.get("ok"):
+        raise SystemExit(f"Nothing to ship in {run_dir}: " + (f"no finished candidate {candidate!r}." if candidate else
+                         "no winner (run it here first, or copy the outputs back and run compare)."))
+    out = os.path.join(pick["folder"], "outputs")
+    p = {**job_params(pick["folder"]), "out": out}
+    recipe = recipes().get(p["recipe"], {})
+    report_md = os.path.join(run_dir, "REPORT.md")
+    write_report(run_dir)
+    shutil.copy(report_md, os.path.join(out, "REPORT.md"))
+    model, done = pick.get("model"), []
+    for dest in dests:
+        kind, _, where = dest.partition(":")
+        url, cmds = None, []
+        if kind == "hf" and "/" in where:
+            cmds = [["upload", out, f"huggingface.co/{where}", "private" if not public else "public"]]
+            url = f"https://huggingface.co/{where}" if dry_run else bench_lib.ship_hub(
+                p, pick, where, private=not public, recipe=recipe, usage=recipe.get("doc", ""))
+        elif kind == "github" and "/" in where:
+            if not dry_run and not shutil.which("gh"):
+                raise SystemExit("Install the GitHub CLI (gh) and run `gh auth login` first.")
+            tag = _slug(f"{pick['name']}-{os.path.basename(os.path.abspath(run_dir))}")
+            assets = [os.path.join(out, "result.json"), report_md]
+            if model and os.path.exists(model):
+                zipped = os.path.join(run_dir, "ship", f"{tag}-model.zip")
+                if os.path.isdir(model) and not dry_run:
+                    os.makedirs(os.path.dirname(zipped), exist_ok=True)
+                    shutil.make_archive(zipped[:-4], "zip", model)
+                assets.insert(0, zipped if os.path.isdir(model) else model)
+            big = [a for a in assets if os.path.exists(a) and os.path.getsize(a) >= 2 * 1024 ** 3]
+            if big:
+                common.log(f"Left out of the release (GitHub's limit is 2 GiB a file): {big}; ship those to hf: instead.")
+            exists = dry_run or subprocess.run(["gh", "repo", "view", where], capture_output=True).returncode == 0
+            cmds = ([] if exists else [["gh", "repo", "create", where, "--public" if public else "--private"]]) + [
+                ["gh", "release", "create", tag, *[a for a in assets if a not in big], "--repo", where,
+                 "--title", f"{pick['name']} ({p['recipe']})", "--notes-file", report_md]]
+            url = f"https://github.com/{where}/releases/tag/{tag}"
+        elif kind == "ollama" and where:
+            files = glob.glob(os.path.join(out, "**", "Modelfile"), recursive=True)
+            if not files:
+                raise SystemExit("No Modelfile in the outputs: only LLM recipes with a GGUF export ship to Ollama.")
+            cmds = [["ollama", "create", where, "-f", files[0]]] + ([["ollama", "push", where]] if "/" in where else [])
+            url = f"https://ollama.com/{where}" if "/" in where else f"ollama run {where}"
+        else:
+            raise SystemExit(f"Unknown destination {dest!r}: use hf:<user>/<repo>, github:<owner>/<repo> or ollama:<name>.")
+        if not dry_run and kind != "hf":
+            for cmd in cmds:
+                common.run(cmd, cwd=os.path.dirname(files[0]) if kind == "ollama" else None)
+        record = {"to": dest, "url": url, "dry_run": dry_run, "commands": [shlex.join(c) for c in cmds]}
+        journal(run_dir, "ship", candidate=pick["name"], **record)
+        done.append(record)
+        print(("Would ship" if dry_run else "Shipped") + f" {pick['name']} to {dest}: {url}"
+              + ("".join(f"\n  {shlex.join(c)}" for c in cmds) if dry_run else ""))
+    if not dry_run:
+        path = os.path.join(out, "result.json")
+        with open(path) as f:
+            r = json.load(f)
+        r["shipped"] = (r.get("shipped") or []) + [{"to": d["to"].split(":")[0], "url": d["url"]} for d in done]
+        with open(path, "w") as f:
+            json.dump(r, f, indent=2, default=str)
+    write_report(run_dir)
+    return done
+
+
+def finished(results, args, run_dir):
+    """After run or auto: ship the winner of a local run when --ship asked, and point at the report."""
+    if args.ship:
+        if args.target != "local":
+            print(f"--ship acts on local runs. When the outputs are back: uv run factory.py compare {run_dir}, then "
+                  f"uv run factory.py ship {run_dir} " + " ".join(f"--to {d}" for d in args.ship))
+        elif common.pick_winner(results) or any(r.get("ok") for r in results):
+            ship(run_dir, args.ship, public=args.public)
+    print(f"\nReport: {os.path.join(run_dir, 'REPORT.md')} (Copy and Download buttons: {os.path.join(run_dir, 'report.html')})")
+    return results
+
+
+def bench_command(args):
+    """Benchmark a model: --model (a folder or Hugging Face id) for --task, or --run (the winner of a
+    finished local run, whose result then carries the benchmark)."""
+    registry = recipes()
+    tasks = registry["bench_model"]["tasks"]
+    winner = None
+    if args.run:
+        _, winner = run_results(args.run)
+        if not winner or not winner.get("model"):
+            raise SystemExit(f"No finished winner with a model in {args.run}.")
+        if args.target != "local":
+            raise SystemExit("--run benchmarks files on this machine: use --target local, or push the model to the Hub and use --model.")
+        model, base, task = winner["model"], winner.get("base_model"), job_params(winner["folder"])["task"]
+    else:
+        model, base, task = args.model, args.base, args.task
+    if not model or task not in tasks:
+        raise SystemExit(f"Give --model and --task ({', '.join(tasks)}), or --run. Voices and image or video LoRAs are "
+                         "benchmarked inside their training job: train them with --bench.")
+    args.data, args.bench, args.allow_paid = "", args.suite, False
+    run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
+    run_dir = os.path.join(ROOT, "runs", run_id)
+    cands = plan(task, [("bench_model", {"model": model, "base_model": base, "bench_data": args.bench_data})], args, registry)
+    results = execute(cands, args.target, args, run_dir)
+    if winner and results and results[0].get("ok") and results[0].get("bench"):
+        path = os.path.join(winner["folder"], "outputs", "result.json")
+        with open(path) as f:
+            r = json.load(f)
+        r["bench"] = results[0]["bench"]
+        with open(path, "w") as f:
+            json.dump(r, f, indent=2, default=str)
+        journal(args.run, "bench", candidate=winner["name"], suite=args.suite, bench_run=run_dir)
+        write_report(args.run)
+        print(f"Benchmark added to {winner['name']}; report: {os.path.join(args.run, 'REPORT.md')}")
 
 
 # ------------------------------------------------------------------ the agent (auto)
@@ -641,7 +1024,8 @@ def plan(task, picks, args, registry):
         cand = f"c{i + 1}-{name}"
         push = args.push_to_hub and (args.push_to_hub if len(picks) == 1 else f"{args.push_to_hub}-{cand}")
         cands.append({"name": cand, "recipe": recipe,
-                      "params": make_params(recipe, cand, args.data, task, overrides or {}, push, args.max_rows)})
+                      "params": make_params(recipe, cand, args.data, task, overrides or {}, push, args.max_rows,
+                                            getattr(args, "bench", None))})
     return cands
 
 
@@ -659,7 +1043,7 @@ def auto(args):
                              f"Pass --task ({', '.join(sorted(AUTO))}). Profile: {json.dumps(prof, default=str)[:400]}")
         picks = [(name, c) for name in AUTO[task] for c in registry[name]["candidates"]]
         common.log(f"task {task}: {len(picks)} candidate(s) from {', '.join(AUTO[task])}")
-        return execute(plan(task, picks, args, registry), args.target, args, run_dir)
+        return finished(execute(plan(task, picks, args, registry), args.target, args, run_dir), args, run_dir)
     return FactoryAgent(args, registry, prof, task, run_dir).run()
 
 
@@ -686,7 +1070,7 @@ class FactoryAgent(agent.FactoryRun):
         return {"recipes": [{"name": r["name"], "title": r["title"], "gpu": r["gpu"], "hosted": r["hosted"],
                              "keys": r["keys"], "params": r["params"], "default_candidates": r["candidates"],
                              "about": (r["doc"] or "").split("\n\n")[0]}
-                            for r in self.registry.values() if inp["task"] in r["tasks"]]}
+                            for r in self.registry.values() if inp["task"] in r["tasks"] and not r.get("bench_only")]}
 
     def tool_search_models(self, inp):
         return {"models": search_models(inp["task"], inp.get("query"))}
@@ -739,9 +1123,30 @@ def main():
     sub.add_parser("list", help="list recipes by task").add_argument("--task", choices=sorted(AUTO))
     sub.add_parser("show", help="a recipe's details and parameters").add_argument("recipe")
     sub.add_parser("compare", help="leaderboard of a run whose outputs were copied back").add_argument("run_dir")
-    for name in ("run", "auto"):
-        sp = sub.add_parser(name, help="run one recipe" if name == "run" else "let the agent pick recipes and candidates")
-        if name == "run":
+    sp = sub.add_parser("ship", help="ship a run's winner to the Hugging Face Hub, a GitHub release or Ollama")
+    sp.add_argument("run_dir")
+    sp.add_argument("--to", action="append", required=True, metavar="DEST",
+                    help="hf:<user>/<repo>, github:<owner>/<repo> or ollama:<name> (repeatable)")
+    sp.add_argument("--candidate", help="ship this candidate instead of the winner")
+    sp.add_argument("--public", action="store_true", help="make new repos public (default: private)")
+    sp.add_argument("--dry-run", action="store_true", help="show what would be sent, send nothing")
+    sp = sub.add_parser("report", help="write the run's Markdown report (REPORT.md, report.html)")
+    sp.add_argument("run_dir")
+    sp.add_argument("--copy", action="store_true", help="also copy it to the clipboard")
+    sp.add_argument("--out", help="also save it to this file")
+    for name in ("run", "auto", "bench"):
+        help_text = {"run": "run one recipe", "auto": "let the agent pick recipes and candidates",
+                     "bench": "benchmark a model (a folder or Hugging Face id) or a run's winner"}[name]
+        sp = sub.add_parser(name, help=help_text)
+        if name == "bench":
+            sp.add_argument("--model", help="a local model folder or a Hugging Face model id")
+            sp.add_argument("--run", help="benchmark the winner of this finished local run instead")
+            sp.add_argument("--base", help="a model to compare with (folder or Hugging Face id)")
+            sp.add_argument("--suite", default="quick", help="quick, knowledge, math, instruct, leaderboard, or the "
+                            "benchmark's own task names (LLMs: lm-evaluation-harness tasks; speech: test-set names)")
+            sp.add_argument("--bench-data", help="vision only: the dataset yaml or folder to measure on")
+            sp.add_argument("--task", choices=["llm", "vlm", "stt", "pretrain", "vision", "decision"])
+        elif name == "run":
             sp.add_argument("recipe")
             sp.add_argument("--set", action="append", default=[], metavar="KEY=VALUE", help="override a parameter")
             sp.add_argument("--sweep", action="append", default=[], metavar="KEY=V1,V2", help="one candidate per value")
@@ -749,8 +1154,14 @@ def main():
             sp.add_argument("--goal", help="what the model is for")
             sp.add_argument("--no-llm", action="store_true", help="no agent: the default candidates for the task")
             sp.add_argument("--allow-paid", action="store_true", help="let auto use paid hosted recipes")
-        sp.add_argument("--data", required=True, help="file, folder, archive, hf:org/name[:config[:split]], kaggle:owner/name, openml:<id> or URL")
-        sp.add_argument("--task", choices=sorted(AUTO), help="the task, when the data and goal do not settle it")
+        if name != "bench":
+            sp.add_argument("--data", required=True, help="file, folder, archive, hf:org/name[:config[:split]], kaggle:owner/name, openml:<id> or URL")
+            sp.add_argument("--task", choices=sorted(AUTO), help="the task, when the data and goal do not settle it")
+            sp.add_argument("--bench", nargs="?", const="quick", metavar="SUITE",
+                            help="benchmark each trained model on its task's public benchmark (SUITE: quick by default)")
+            sp.add_argument("--ship", action="append", default=[], metavar="DEST",
+                            help="after a local run, ship the winner: hf:<user>/<repo>, github:<owner>/<repo>, ollama:<name>")
+            sp.add_argument("--public", action="store_true", help="make repos created by --ship public (default: private)")
         sp.add_argument("--target", choices=TARGETS, default="local")
         sp.add_argument("--parallel", type=int, help="candidates at once (default: one per GPU, else 2)")
         sp.add_argument("--max-rows", type=int, help="use at most this many rows")
@@ -767,7 +1178,7 @@ def main():
                 continue
             print(f"\n{task}")
             for r in registry.values():
-                if task in r["tasks"]:
+                if task in r["tasks"] and not r.get("bench_only"):
                     where = "hosted API, " + ", ".join(r["keys"]) if r["hosted"] else (f"GPU {r['gpu']}" if r["gpu"] else "CPU")
                     print(f"  {r['name']:<22} {r['title']}  [{where}; {r['license']}]")
     elif args.cmd == "show":
@@ -777,8 +1188,16 @@ def main():
         for k, v in r["params"].items():
             print(f"  {k} = {json.dumps(v)}")
         print(f"\nDefault candidates for auto: {json.dumps(r['candidates'])}")
+        print("\nBenchmark any model: factory.py bench --model <folder or Hugging Face id> --task <task>")
     elif args.cmd == "compare":
         compare(args.run_dir)
+    elif args.cmd == "ship":
+        ship(args.run_dir, args.to, args.candidate, args.public, args.dry_run)
+    elif args.cmd == "report":
+        write_report(args.run_dir, args.out, args.copy)
+        print(f"Report: {os.path.join(args.run_dir, 'REPORT.md')} (page with Copy and Download: {os.path.join(args.run_dir, 'report.html')})")
+    elif args.cmd == "bench":
+        bench_command(args)
     elif args.cmd == "run":
         recipe = registry.get(args.recipe) or sys.exit(f"Unknown recipe {args.recipe!r}. Run: uv run factory.py list")
         if recipe["hosted"]:
@@ -795,7 +1214,8 @@ def main():
         args.allow_paid = True  # naming a hosted recipe is the consent
         cands = plan(task, [(recipe["name"], {**overrides, **c}) for c in combos], args, registry)
         run_id = time.strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
-        execute(cands, args.target, args, os.path.join(ROOT, "runs", run_id))
+        run_dir = os.path.join(ROOT, "runs", run_id)
+        finished(execute(cands, args.target, args, run_dir), args, run_dir)
     else:
         auto(args)
 

@@ -11,6 +11,7 @@ yaml itself.
 Score: top-1 accuracy (classification) or mAP50-95 (detection) on the test split when there is
 one, else the validation split.
 Output: outputs/best.pt and an exported copy (ONNX by default).
+Benchmark (bench): Ultralytics benchmark mode, accuracy and speed after export to each format.
 License: AGPL-3.0; closed-source use needs an Ultralytics Enterprise License.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
@@ -56,4 +57,5 @@ def main(p):
     shutil.copy(best_path, os.path.join(out, "best.pt"))
     exported = best.export(format=p["export"]) if p["export"] else None
     finish(p, float(metrics.results_dict[key]), "mAP50-95" if detect else "top1_accuracy", split=split,
-           weights=weights, exported=str(exported) if exported else None)
+           model=os.path.join(out, "best.pt"), base_model=weights, exported=str(exported) if exported else None,
+           bench_data=data, imgsz=p["imgsz"] or (640 if detect else 224))

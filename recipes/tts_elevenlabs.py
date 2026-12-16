@@ -9,6 +9,8 @@ Data: a few minutes of one speaker: audio files (a folder, an archive, metadata.
 dataset); transcripts are not needed.
 Score: none. Output: the voice ID (in outputs/result.json) and outputs/sample.mp3. The voice lives
 in your ElevenLabs account and cannot be downloaded.
+Benchmark (bench): the cloned voice speaks the 20 Harvard sentences (billed as usual); scored for
+intelligibility, naturalness (UTMOS) and speaker similarity (WavLM), against your recordings.
 Only clone a voice whose speaker has agreed to it. Needs ELEVENLABS_API_KEY; usage is billed.
 """
 from _common import *  # noqa: F403 -- factory.py pastes recipes/_common.py here
@@ -45,8 +47,16 @@ def main(p):
     finally:
         for h in handles:
             h.close()
-    sample = os.path.join(outdir(p), "sample.mp3")
-    with open(sample, "wb") as f:
-        for chunk in client.text_to_speech.convert(voice_id=voice.voice_id, text=p["sample_text"], model_id=p["tts_model"]):
-            f.write(chunk)
-    finish(p, None, None, voice_id=voice.voice_id, clips=len(handles), sample=sample)
+    def speak(text, path):
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "wb") as f:
+            for chunk in client.text_to_speech.convert(voice_id=voice.voice_id, text=text, model_id=p["tts_model"]):
+                f.write(chunk)
+        return path
+
+    out = outdir(p)
+    sample = speak(p["sample_text"], os.path.join(out, "sample.mp3"))
+    harvard = [{"text": t, "wav": speak(t, os.path.join(out, "bench", "harvard", f"{i:02d}.mp3"))}
+               for i, t in enumerate(HARVARD)] if p.get("bench") else []
+    finish(p, None, None, model=None, voice_id=voice.voice_id, clips=len(handles), sample=sample,
+           reference=clips[0], real_samples=clips[1:11], bench_samples=harvard)

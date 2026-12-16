@@ -298,17 +298,41 @@ function renderWinner(final, report) {
     <pre><code>uv run predict.py ${esc(final.model_path)} new.csv predictions.csv</code></pre>
     ${final.script ? `<div class="actions"><button class="quiet" id="copy" type="button">Copy Python script</button><span>A standalone script that rebuilds this model from your data.</span></div>
     <details><summary>Show the script</summary><pre><code>${esc(final.script)}</code></pre></details>` : ""}
+    ${report ? `<div class="actions"><button class="quiet" id="copy-report" type="button">Copy report</button><button class="quiet" id="save-report" type="button">Download report</button><span>Everything this run did, as Markdown.</span></div>` : ""}
     ${top.length ? `<h4 style="margin-top:24px">What the model leans on most</h4><div class="feats">${top.map(t =>
       `<span>${esc(t.feature.replace(/^(num|cat)__/, ""))}</span><div class="bar" title="${t.importance}" style="width:${(t.importance / max * 100).toFixed(1)}%"></div>`).join("")}</div>` : ""}
     ${text.split("\n").filter(l => l.trim()).length > 1 ? `<div class="report">${markdown(text)}</div>` : ""}`);
   el.classList.add("winner");
 }
 
-let finalModel = null;
+let finalModel = null, runInfo = null, reportMd = "";
+
+function fullReport(report) {
+  // Markdown of the whole run: the data, every round, the finalists, the winner and how to use it.
+  const lines = [`# ML Factory report: ${runInfo ? runInfo.dataset + ", predicting " + runInfo.target : "run"}`, "",
+    `${new Date().toISOString().slice(0, 16).replace("T", " ")}. ${runInfo ? `${runInfo.rows} rows and ${runInfo.features} other columns; ${runInfo.split.hidden_rows} rows held back as the final exam (${runInfo.split.method}).` : ""}`];
+  const flags = Object.entries((runInfo && runInfo.flags) || {});
+  if (flags.length) lines.push("", "Columns flagged: " + flags.map(([c, f]) => `${c} (${f.map(x => FLAG[x] || x).join(", ")})`).join("; ") + ".");
+  for (const [n, r] of Object.entries(rounds)) {
+    const rows = r.rows.filter(x => x[r.pm] != null).sort((a, b) => LOWER[r.pm] ? a[r.pm] - b[r.pm] : b[r.pm] - a[r.pm]);
+    lines.push("", `## Round ${n}: ${r.portfolio ? "the standard line-up" : "tuning the front-runners"}`, "");
+    if (!r.portfolio && r.rationale) lines.push(r.rationale, "");
+    if (r.drops && r.drops.length) lines.push(`Left out: ${r.drops.join(", ")}.`, "");
+    lines.push(`| Model | Family | ${METRIC[r.pm] || r.pm} | Spread | Overfit gap | Time (s) |`, "|---|---|---|---|---|---|",
+      ...rows.map(x => `| ${x.name} | ${FAMILY[x.model] || x.model || ""} | ${fmt(x[r.pm])} | ${fmt(x.std)} | ${fmt(x.overfit_gap)} | ${x.fit_seconds} |`),
+      ...r.rows.filter(x => x[r.pm] == null).map(x => `| ${x.name} | failed | | | | |`));
+  }
+  if (report && report.markdown) lines.push("", report.markdown.replace(/^# .*\n/, "").trim());
+  if (finalModel) lines.push("", "## Recommended model", "",
+    `${finalModel.name}, ${FAMILY[finalModel.spec.model] || finalModel.spec.model}, trained on all ${finalModel.n_rows} rows. Saved as \`${finalModel.model_path}\`.`,
+    "", "Predict new rows: \`uv run predict.py " + finalModel.model_path + " new.csv predictions.csv\`");
+  return lines.join("\n") + "\n";
+}
 function handle(e) {
   const p = e.payload;
   if (e.kind === "run_start") {
     started = e.ts * 1000;
+    runInfo = p;
     const flags = Object.entries(p.flags || {});
     block("data", `<h3>${esc(p.dataset)}: predicting ${esc(p.target)}</h3>
       <p class="sub">${p.rows.toLocaleString()} rows, ${p.features} other columns. ${p.split.hidden_rows.toLocaleString()} rows are locked away for the final exam (${esc(p.split.method)}).</p>
@@ -339,6 +363,7 @@ function handle(e) {
   } else if (e.kind === "final_model") {
     finalModel = p; recommended = p.name; renderFinalists(); renderWinner(p, null);
   } else if (e.kind === "report") {
+    reportMd = fullReport(p);
     renderWinner(finalModel, p);
   } else if (e.kind === "run_end") {
     status(p.completed ? "Done. Your model is ready." : "The run ended before a model was chosen.");
@@ -367,7 +392,7 @@ async function poll() {
 }
 
 function reset() {
-  since = 0; started = 0; rounds = {}; drops = []; finalists = recommended = finalModel = pm = null;
+  since = 0; started = 0; rounds = {}; drops = []; finalists = recommended = finalModel = pm = runInfo = null; reportMd = "";
   $("feed").innerHTML = ""; $("clock").textContent = "";
   $("empty").hidden = true; $("status").hidden = false;
 }
@@ -403,10 +428,20 @@ $("form").addEventListener("submit", async e => {
   poll();
 });
 $("feed").addEventListener("click", async e => {  // delegated: the winner block is re-rendered when the report arrives
-  if (e.target.id !== "copy") return;
-  try { await navigator.clipboard.writeText(finalModel.script); e.target.textContent = "Copied"; }
-  catch { e.target.textContent = "Copy failed, use Show the script"; }
-  setTimeout(() => { e.target.textContent = "Copy Python script"; }, 2500);
+  const id = e.target.id;
+  if (id === "save-report") {
+    const a = document.createElement("a");
+    a.href = URL.createObjectURL(new Blob([reportMd], { type: "text/markdown" }));
+    a.download = `report-${(runInfo && runInfo.dataset || "run").replace(/\W+/g, "-")}.md`;
+    a.click();
+    URL.revokeObjectURL(a.href);
+    return;
+  }
+  if (id !== "copy" && id !== "copy-report") return;
+  const label = e.target.textContent;
+  try { await navigator.clipboard.writeText(id === "copy" ? finalModel.script : reportMd); e.target.textContent = "Copied"; }
+  catch { e.target.textContent = id === "copy" ? "Copy failed, use Show the script" : "Copy failed, use Download"; }
+  setTimeout(() => { e.target.textContent = label; }, 2500);
 });
 $("stop").addEventListener("click", () => { fetch("/stop", { method: "POST" }); status("Stopping after the current model…"); });
 

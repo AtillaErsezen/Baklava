@@ -10,6 +10,9 @@ Data: images (jpg, png, webp; a folder, an archive or an hf: dataset with image 
 columns) with same-name .txt captions. Video models (Wan) learn from still images too: the
 toolkit trains them one frame at a time, so this teaches a look, character or style, not motion.
 Score: none. Judge the samples it renders while training (outputs/<name>/samples).
+Benchmark (bench): the DreamBench protocol. The samples become DreamBooth's evaluation prompts
+(subject_kind "object" or "live", subject_class the noun, e.g. "dog"), rendered before training and
+at the end, scored with DINO, CLIP-I and CLIP-T; video samples also get VBench's frame consistency.
 Output: outputs/lora.safetensors, for ComfyUI, diffusers or the toolkit's own UI.
 Presets, with the licence of their base model: chroma (Apache-2.0), flux_dev (gated,
 non-commercial), flux_schnell (gated, Apache-2.0), qwen_image (Apache-2.0), sd35_large (gated),
@@ -26,6 +29,7 @@ RECIPE = {
     "gpu": "L4",
     "keys": [],
     "params": {"preset": None, "steps": 2000, "trigger_word": None, "caption": None, "prompts": None,
+               "subject_class": "subject", "subject_kind": "object",
                "torch_index": "https://download.pytorch.org/whl/cu128"},
     "candidates": [{}],
 }
@@ -78,6 +82,13 @@ def main(p):
     captions = [open(f, encoding="utf-8").read().strip() for f in sorted(glob.glob(os.path.join(images, "*.txt")))[:3]]
     prompts = p["prompts"] or [c for c in captions if c] or ["a photo"]
     sample["prompts"] = [("[trigger] " + s if p["trigger_word"] and "[trigger]" not in s else s) for s in prompts]
+    bench_prompts = []
+    if p.get("bench"):  # DreamBench: render its prompts before training and once at the end
+        templates = DREAMBENCH[p["subject_kind"]][: 6 if p.get("task") == "video" else None]  # videos are slow to render
+        fill = lambda t, trigger: " ".join(t.format(trigger, p["subject_class"]).split())  # noqa: E731
+        sample["prompts"] = [fill(t, "[trigger]" if p["trigger_word"] else "") for t in templates]
+        bench_prompts = [fill(t, "") for t in templates]
+        sample["sample_every"] = p["steps"]
     cfg_path = os.path.join(out, "config.yaml")
     with open(cfg_path, "w") as f:
         yaml.safe_dump(cfg, f, sort_keys=False)
@@ -87,5 +98,5 @@ def main(p):
     if not loras:
         raise SystemExit(f"Training finished but no LoRA was written to {os.path.join(out, name)}")
     shutil.copy(loras[-1], os.path.join(out, "lora.safetensors"))
-    finish(p, None, None, preset=preset, images=n, lora=os.path.join(out, "lora.safetensors"),
-           samples=os.path.join(out, name, "samples"))
+    finish(p, None, None, model=os.path.join(out, "lora.safetensors"), preset=preset, images=n,
+           samples=os.path.join(out, name, "samples"), bench_prompts=bench_prompts, training_images=images)
