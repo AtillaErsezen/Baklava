@@ -1,7 +1,11 @@
 """Offline checks, no network: `uv run test_ml_factory.py`. Needs data/ (`uv run make_demo_data.py`).
 The last check runs the full agent loop with --no-llm."""
+import base64
 import glob
+import json
 import os
+import re
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -150,104 +154,192 @@ def test_ui_server():
             os.remove(f)
 
 
-def test_llm_scores():
-    import llm_train as lt
+def test_factory_registry():
+    import factory
 
-    assert lt.token_f1("The cat sat.", "the cat sat") == 1.0 and lt.token_f1("dog", "cat") == 0.0
-    assert abs(lt.token_f1("the cat", "the cat sat down") - 2 / 3) < 1e-9  # precision 1, recall 0.5
-    assert lt.wer(["the cat sat"], ["the cat sat"]) == 0.0
-    assert abs(lt.wer(["the bat sat down"], ["the cat sat"]) - 2 / 3) < 1e-9  # 1 substitution + 1 insertion / 3
-    qs = {"cat": {"type": "choice", "options": ["a", "b"]}, "ok": {"type": "noul"},
-          "pri": {"type": "score", "min": 0, "max": 10}}
-    score, per_q = lt.decision_agreement([{"cat": "a", "ok": True, "pri": 5.0}, {"cat": "b", "ok": True, "pri": 0.0}],
-                                         [{"cat": "a", "ok": "yes", "pri": 5}, {"cat": "a", "ok": "no", "pri": 10}], qs)
-    assert per_q == {"cat": 0.5, "ok": 0.5, "pri": 0.5} and score == 0.5
-    assert lt.pick_winner([{"ok": True, "score": 0.2, "name": "a"}, {"ok": False, "name": "b"},
-                           {"ok": True, "score": 0.7, "name": "c"}])["name"] == "c"
-    assert lt.pick_winner([{"ok": False}]) is None
-    assert set(lt.PORTFOLIO) == set(lt.DEFAULTS) == set(lt.BUILDERS) == set(lt.KINDS)
-
-
-def test_llm_setup():
-    import llm_factory as lf
-
-    guess = lambda d, media=None: lf.infer_setup(pd.DataFrame(d), media)
-    t = guess({"instruction": ["hi", "bye"] * 10, "output": ["hello", "ciao"] * 10})
-    assert t["kind"] == "text" and t["columns"] == {"prompt": "instruction", "response": "output"}
-    d = guess({"text": [f"ticket {i} about a long enough problem" for i in range(40)],
-               "category": ["billing", "tech"] * 20, "urgent": ["yes", "no"] * 20, "priority": [i * 2.5 for i in range(40)]})
-    assert d["kind"] == "decision" and d["columns"]["inputs"] == ["text"]
-    assert d["questions"] == {"category": {"type": "choice", "options": ["billing", "tech"]}, "urgent": {"type": "noul"},
-                              "priority": {"type": "score", "min": 0.0, "max": 97.5}}
-    assert guess({"image": ["a.png", "b.jpg"], "question": ["q"] * 2, "answer": ["a"] * 2})["kind"] == "vision"
-    assert guess({"audio": ["a.wav", "b.wav"], "text": ["x", "y"]})["kind"] is None  # stt or tts: the goal decides
-    one_class = guess({"text": ["a long review text"] * 4, "label": ["neg"] * 4}, {"label": ["neg", "pos"]})
-    assert one_class["questions"] == {"label": {"type": "choice", "options": ["neg", "pos"]}}
+    registry = factory.recipes()
+    assert len(registry) >= 15
+    args = SimpleNamespace(data="data/churn.csv", push_to_hub=None, max_rows=None, allow_paid=True)
+    for name, r in registry.items():
+        assert set(r["tasks"]) <= set(factory.AUTO), name
+        assert r["gpu"] in (None, *factory.GPUS) and r["title"] and r["repo"].startswith("http") and r["license"], name
+        assert not r["hosted"] or r["keys"], f"{name}: a hosted recipe must name its API key"
+        for cand in r["candidates"]:
+            assert set(cand) <= set(r["params"]), f"{name}: candidate {cand} uses unknown params"
+        for c in factory.plan(r["tasks"][-1], [(name, cand) for cand in r["candidates"]], args, registry):
+            compile(factory.render(r, c["params"]), f"{name}.job.py", "exec")
+    for task, names in factory.AUTO.items():
+        assert all(task in registry[n]["tasks"] and not registry[n]["hosted"] for n in names), task
+    try:
+        factory.plan("llm", [("llm_together", {})], SimpleNamespace(**{**vars(args), "allow_paid": False}), registry)
+        raise AssertionError("auto must not pick a paid recipe without --allow-paid")
+    except ValueError:
+        pass
+    try:
+        factory.make_params(registry["tabular_flaml"], "c1", "x.csv", "tabular", {"targett": "y"})
+        raise AssertionError("a misspelt parameter must be refused")
+    except SystemExit:
+        pass
 
 
-def test_llm_notebook_and_run():
-    import ast
-    import base64
-    import json
+def test_factory_helpers():
     import tempfile
+    import zipfile
 
-    import llm_factory as lf
-    import llm_train as lt
+    import factory
+
+    c = factory.common
+
+    assert c.token_f1("The cat sat.", "the cat sat") == 1.0 and c.token_f1("dog", "cat") == 0.0
+    assert abs(c.token_f1("the cat", "the cat sat down") - 2 / 3) < 1e-9
+    assert abs(c.wer(["the bat sat down"], ["the cat sat"]) - 2 / 3) < 1e-9  # 1 substitution + 1 insertion / 3
+    rows = list(range(50))
+    assert c.split_rows(rows) == c.split_rows(rows) and len(c.split_rows(rows)[1]) == 5
+    ok = lambda name, score, metric="acc", hib=True: {"ok": True, "name": name, "score": score, "metric": metric,
+                                                      "higher_is_better": hib}
+    assert c.pick_winner([ok("a", 0.2), ok("b", 0.7), {"ok": False}])["name"] == "b"
+    assert c.pick_winner([ok("a", 0.3, "wer", False), ok("b", 0.1, "wer", False)])["name"] == "b"
+    assert c.pick_winner([ok("a", 0.3, "wer"), ok("b", 0.9, "accuracy")]) is None  # not comparable
+    assert c.pick_winner([{**ok("a", None)}]) is None
 
     with tempfile.TemporaryDirectory() as tmp:
-        data = f"{tmp}/chats.jsonl"
-        with open(data, "w") as f:
-            f.writelines(json.dumps({"prompt": f"q{i}", "response": f"a{i}"}) + "\n" for i in range(30))
+        archive = os.path.join(tmp, "data.zip")
+        with zipfile.ZipFile(archive, "w") as z:
+            z.writestr("../escape.txt", "x")
+            z.writestr("inner/a.txt", "y")
+        folder = c.extract(archive)
+        assert not os.path.exists(os.path.join(tmp, "escape.txt"))  # nothing written outside the archive's folder
+        assert os.path.commonpath([folder, tmp]) == tmp
 
-        # --kaggle: no training, a notebook that carries the trainer, the data and the plan
-        run = lf.LLMFactoryRun(data, "answer questions", no_llm=True, kaggle=f"{tmp}/run.ipynb")
-        run.run()
-        with open(f"{tmp}/run.ipynb") as f:
-            nb = json.load(f)
-        code = [c["source"] for c in nb["cells"] if c["cell_type"] == "code"]
-        trainer = next(c for c in code if c.startswith("%%writefile llm_train.py\n"))
-        with open(lt.__file__) as f:
-            assert trainer.split("\n", 1)[1] == f.read()
-        scope = {}
-        exec(next(c for c in code if c.startswith("PLAN = ")), scope)  # the plan cell is plain Python literals
-        assert scope["PLAN"]["kind"] == "text" and scope["PLAN"]["data"] == "/kaggle/working/chats.jsonl"
-        assert scope["PLAN"]["candidates"] == lt.PORTFOLIO["text"]
-        payload = ast.parse(next(c for c in code if c.startswith("import base64"))).body[1].body[0].value.args[0].args[0]
-        with open(data, "rb") as f:
-            assert base64.b64decode(payload.value) == f.read()
-        assert "run_plan(PLAN" in code[-1] and nb["metadata"]["kaggle"]["isGpuEnabled"]
-        for f in glob.glob(f"runs/{run.run_id}_*"):
-            os.remove(f)
+        voice = os.path.join(tmp, "voice")
+        os.makedirs(os.path.join(voice, "wavs"))
+        for n in ("a", "b"):
+            open(os.path.join(voice, "wavs", f"{n}.wav"), "wb").close()
+        with open(os.path.join(voice, "metadata.csv"), "w") as f:
+            f.write("a|hello there|Hello there.\nb|second line\nmissing|no audio\n")
+        pairs = c.audio_rows({"data": voice})
+        assert [t for _, t in pairs] == ["Hello there.", "second line"] and all(os.path.isabs(a) for a, _ in pairs)
 
-        # local run with the trainer replaced: the best test score wins, whatever order results arrive in
-        scores = {"smollm2-360m": 0.31, "qwen2.5-0.5b": 0.58, "qwen2.5-1.5b": None}
-        real = lt.train_all, lt.export_winner
+        chats = os.path.join(tmp, "chats.jsonl")
+        with open(chats, "w") as f:
+            f.write(json.dumps({"instruction": "hi", "output": "hello"}) + "\n")
+            f.write(json.dumps({"conversations": [{"from": "human", "value": "q"}, {"from": "gpt", "value": "a"}]}) + "\n")
+        msgs = [r["messages"] for r in c.chat_rows({"data": chats, "system": "Be brief."})]
+        assert msgs[0] == [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "hi"},
+                           {"role": "assistant", "content": "hello"}]
+        assert msgs[1][-1] == {"role": "assistant", "content": "a"}
 
-        def fake_train_all(plan, out_dir, parallel=None, on_result=None):
-            assert plan["columns"]["prompt"] == "prompt" and plan["data"] == data
-            results = [{"name": c["name"], "ok": True, "base_model": c["base_model"], "score": scores[c["name"]],
-                        "metrics": {"token_f1": scores[c["name"]]}, "train_seconds": 1.0, "model_dir": tmp}
-                       if scores[c["name"]] is not None else
-                       {"name": c["name"], "ok": False, "base_model": c["base_model"], "error": "CUDA out of memory"}
-                       for c in plan["candidates"]]
-            for r in results:
-                on_result(r)
-            return results
 
-        lt.train_all = fake_train_all
-        lt.export_winner = lambda winner, plan, out_dir, losers=(): {"model_dir": tmp, "zip": f"{tmp}/m.zip",
-                                                                     "ollama": True, "note": None}
-        run = lf.LLMFactoryRun(data, "answer questions", no_llm=True)
+def test_factory_profile():
+    import tempfile
+
+    import factory
+
+    churn_profile = factory.profile("data/churn.csv")
+    assert churn_profile["task"] == "tabular" and churn_profile["rows"] == 3000
+    assert factory.choose_task(churn_profile, "segment our customers") == "clustering"
+    with tempfile.TemporaryDirectory() as tmp:
+        def folder(name, files):
+            root = os.path.join(tmp, name)
+            for f in files:
+                os.makedirs(os.path.dirname(os.path.join(root, f)), exist_ok=True)
+                open(os.path.join(root, f), "w").close()
+            return root
+        photos = factory.profile(folder("photos", ["1.jpg", "1.txt", "2.png", "2.txt"]))
+        assert photos["task"] == "image" and factory.choose_task(photos, "a style for my videos") == "video"
+        assert factory.profile(folder("classes", ["cat/1.jpg", "cat/2.jpg", "dog/1.jpg"]))["task"] == "vision"
+        speech = factory.profile(folder("speech", ["a.wav", "metadata.csv"]))
+        assert speech["task"] is None and factory.choose_task(speech, "transcribe calls") == "stt"
+        assert factory.choose_task(speech, "read my book aloud in my voice") == "tts"
+        chats = os.path.join(tmp, "chats.jsonl")
+        pd.DataFrame({"prompt": ["a", "b"], "response": ["c", "d"]}).to_json(chats, orient="records", lines=True)
+        assert factory.profile(chats)["task"] == "llm"
+        tickets = os.path.join(tmp, "tickets.csv")
+        pd.DataFrame({"text": [f"ticket {i} about a long enough billing or login problem" for i in range(40)],
+                      "team": ["billing", "access"] * 20, "urgent": ["yes", "no"] * 20}).to_csv(tickets, index=False)
+        assert factory.profile(tickets)["task"] == "decision"
+
+
+def test_factory_exports():
+    import ast
+    import subprocess
+    import tempfile
+
+    import factory
+
+    registry = factory.recipes()
+    args = SimpleNamespace(data="data/churn.csv", push_to_hub="me/churn", max_rows=None, allow_paid=True,
+                           kaggle_user="someone", launch=False, parallel=None, force=False)
+    data = os.path.abspath("data/churn.csv")
+    with tempfile.TemporaryDirectory() as tmp:
+        def export(target):
+            cands = factory.plan("llm", [("llm_unsloth", {"base_model": m}) for m in ("a/b", "c/d")], args, registry)
+            run_dir = os.path.join(tmp, target)
+            factory.execute(cands, target, args, run_dir)
+            return run_dir
+
+        nb_dir = export("kaggle")
+        nb = json.load(open(os.path.join(nb_dir, "notebook.ipynb")))
+        for cell in nb["cells"]:
+            if cell["cell_type"] == "code" and not cell["source"].startswith("%pip"):
+                compile(cell["source"].split("\n", 1)[1] if cell["source"].startswith("%%writefile") else cell["source"], "cell", "exec")
+        meta = json.load(open(os.path.join(nb_dir, "kernel-metadata.json")))
+        assert meta["id"].startswith("someone/") and meta["id"].endswith(meta["title"]) and meta["enable_gpu"]
+        payload = next(c["source"] for c in nb["cells"] if "b64decode" in c["source"])
+        assert base64.b64decode(re.search(r'b64decode\("([^"]+)"\)', payload).group(1)) == open(data, "rb").read()
+
+        sky = export("skypilot")
+        task = open(os.path.join(sky, "c1-llm_unsloth", "task.yaml")).read()
+        assert f'"/data/churn.csv": "{data}"' in task and "uv run job.py" in task
+        job_params = ast.literal_eval(open(os.path.join(sky, "c1-llm_unsloth", "job.py")).read().split("PARAMS = ")[1].split("\n\n")[0])
+        assert job_params["data"] == "/data/churn.csv" and job_params["push_to_hub"] == "me/churn-c1-llm_unsloth"
+        modal_dir = export("modal")
+        modal_src = open(os.path.join(modal_dir, "c2-llm_unsloth", "modal_job.py")).read()
+        compile(modal_src, "modal_job.py", "exec")
+        assert repr(data) in modal_src and "gpu='T4'" in modal_src
+        hf = export("hf-jobs")
+        launch = open(os.path.join(hf, "launch.sh")).read()
+        assert f"-v {os.path.dirname(data)}:/data/data" in launch and "--flavor t4-small" in launch
+        for d in (sky, modal_dir, hf):
+            subprocess.run(["bash", "-n", os.path.join(d, "launch.sh")], check=True)
         try:
-            run.run()
-            assert run.final["name"] == "qwen2.5-0.5b" and run.report["recommended"] == "qwen2.5-0.5b"
-            assert "| qwen2.5-0.5b ★ |" in run.report["markdown"] and "| failed |" in run.report["markdown"]
-            assert [e["kind"] for e in run.events].count("candidate") == 3
-            assert "error" in run.tool_train_candidates({"rationale": "t", "kind": "decision", "candidates": []})  # kind is fixed
-        finally:
-            lt.train_all, lt.export_winner = real
-            for f in glob.glob(f"runs/{run.run_id}_*"):
-                os.remove(f)
+            factory.execute(factory.plan("llm", [("llm_unsloth", {})], SimpleNamespace(**{**vars(args), "push_to_hub": None}),
+                                         registry), "hf-jobs", args, os.path.join(tmp, "nohub"))
+            raise AssertionError("hf-jobs must refuse to run without a Hub repo for the outputs")
+        except SystemExit:
+            pass
+
+
+def test_factory_local_run():
+    """Real jobs: two tiny scripts through the parallel runner, then a real clustering recipe."""
+    import tempfile
+
+    import factory
+
+    c = factory.common
+
+    with tempfile.TemporaryDirectory() as tmp:
+        folders = []
+        for name, score in (("slow", 0.4), ("fast", 0.9)):
+            folder = os.path.join(tmp, name)
+            os.makedirs(folder)
+            with open(os.path.join(folder, "job.py"), "w") as f:
+                f.write("import json, os\nos.makedirs('outputs')\n"
+                        f"json.dump({{'name': '{name}', 'score': {score}, 'metric': 'acc'}}, open('outputs/result.json', 'w'))\n")
+            folders.append(folder)
+        os.makedirs(os.path.join(tmp, "broken"))
+        with open(os.path.join(tmp, "broken", "job.py"), "w") as f:
+            f.write("raise SystemExit('no data')\n")
+        results = c.run_jobs([*folders, os.path.join(tmp, "broken")], parallel=3)
+        assert c.pick_winner(results)["name"] == "fast" and not results[2]["ok"] and "no data" in results[2]["error"]
+
+        registry = factory.recipes()
+        args = SimpleNamespace(data="data/churn.csv", push_to_hub=None, max_rows=None, allow_paid=False,
+                               launch=False, parallel=None, force=False)
+        cands = factory.plan("clustering", [("cluster_sklearn", {"drop": ["customer_id", "Churn"], "k_max": 4})], args, registry)
+        results = factory.execute(cands, "local", args, os.path.join(tmp, "cluster"))
+        assert results[0]["ok"] and results[0]["metric"] == "silhouette" and -1 <= results[0]["score"] <= 1, results
+        assert os.path.exists(os.path.join(tmp, "cluster", "c1-cluster_sklearn", "outputs", "clusters.csv"))
 
 
 if __name__ == "__main__":

@@ -336,7 +336,7 @@ class FactoryRun:
     the LLM tool loop (profile/inspect/experiment/confirm/report), and save the result.
     One instance = one dataset + target; not reused across runs."""
 
-    system_prompt, tools = SYSTEM_PROMPT, TOOLS  # llm_factory.LLMFactoryRun swaps these and _start()
+    system_prompt, tools = SYSTEM_PROMPT, TOOLS  # factory.FactoryAgent swaps these and _start()
 
     def __init__(self, data_path: str, target: str, task_hint: str | None = None, goal: str | None = None,
                  no_llm: bool = False):

@@ -1,9 +1,15 @@
-# ML Factory — local single agent
+# AI Factory
 
-Give it a table and a target column, tell it what the model is for, and it finds the best model on your own machine.
-Nothing leaves your computer unless you point it at a remote LLM.
+One place to train models with the open-source tools and hosted APIs that already do it well: tables, clustering,
+image classification and detection, LLM fine-tuning and training from scratch, vision-language models, decision
+models, image and video LoRAs, voices and speech recognition. It does not reimplement them; each recipe wraps one.
+Run jobs on this machine, or export them as a script, a notebook (Colab, Kaggle) or a cloud job (SkyPilot, Modal,
+Hugging Face Jobs). See [AI Factory](#ai-factory-one-access-point) below.
 
-What a run does:
+The tabular tool that started the project is still here and described first: give it a table and a target column,
+and it finds the best model on your own machine, with a statistical comparison of the finalists.
+
+What a tabular run does:
 
 1. Holds back 20% of the rows as a hidden test set.
 2. Profiles the data and drops leaky, id-like and constant columns.
@@ -79,65 +85,83 @@ Use the model on new rows:
 uv run predict.py runs/<run_id>_model.joblib new.csv predictions.csv
 ```
 
-## LLM Factory: fine-tune open models
+## AI Factory: one access point
 
-`llm_factory.py` does for language, vision and speech models what the tabular agent does for tables: you give it
-data and a goal, a crafter agent picks open models from Hugging Face, several candidates are fine-tuned in parallel,
-each is scored on the same held-out test rows, and the one with the best test score is exported.
+`factory.py` is a hub over existing projects. Each file in `recipes/` wraps one of them, and the factory turns a recipe
+plus your data into a single self-contained Python job (its dependencies are declared at the top, so `uv run job.py`
+works anywhere). Run several candidates in parallel, and the one with the best score on held-out data wins.
 
-> Status: the training code in `llm_train.py` has not been executed yet. Data profiling, Hub search, the run flow
-> and the Kaggle export are tested; the first real training run is the test of the rest.
-
-| Kind | What it trains | Data columns | Test score |
-|---|---|---|---|
-| `text` | chat / instruction LLM, LoRA | `prompt` + `response`, or `messages` | word-overlap F1 of generated answers |
-| `decision` | "System One" model: typed decisions (choice, yes/no, score) from one encoder pass, no text generation | input text + one column per decision | agreement with the labels |
-| `vision` | vision-language model, LoRA | `image` + `prompt` + `response` | word-overlap F1 of generated answers |
-| `stt` | speech-to-text, Whisper family | `audio` + `text` | 1 − word error rate |
-| `tts` | text-to-speech, SpeechT5, single speaker | `audio` + `text` | minus spectrogram loss |
-
-Common column names (`instruction`/`output`, `question`/`answer`, ...) are recognised; the agent maps the rest.
-Data is a `.jsonl`, `.json`, `.csv` or `.parquet` file, or a Hugging Face dataset as `hf:org/name[:config[:split]]`.
-Image and audio columns hold file paths or URLs.
-
-Train on Kaggle's free GPUs (nothing heavy is installed or run on your machine):
+> Status: the FLAML and scikit-learn recipes have been run end to end. Every other recipe renders into a job that
+> compiles, and its integration follows the tool's current docs and API, but none has been run yet: they need an
+> NVIDIA GPU or a paid API key. Expect fixes on the first real run of each.
 
 ```bash
-uv run llm_factory.py chats.jsonl --goal "answer support questions in our tone" --kaggle run.ipynb
+uv run factory.py list                       # every recipe, by task
+uv run factory.py show llm_unsloth           # what it wraps, its data format and parameters
+uv run factory.py run tabular_flaml --data data/churn.csv --set target=Churn --set 'drop=["customer_id"]'
+uv run factory.py run stt_whisper --data hf:org/speech --sweep base_model=openai/whisper-base,openai/whisper-small --target kaggle
+uv run factory.py auto --data photos/ --goal "my dog's look for video clips" --no-llm --target modal
+uv run factory.py compare runs/<run_id>     # leaderboard once cloud outputs are copied back
 ```
 
-On kaggle.com choose Create > Notebook > File > Import notebook, set the accelerator to GPU T4 x2, turn Internet on
-and run all. The winner appears as a zip in the notebook's output. Data files up to 5 MB for `text` and `decision`
-are embedded in the notebook; larger files, images and audio go in as a Kaggle dataset.
+`auto` lets the crafter agent (the local LLM, as in the tabular tool) pick the task, recipes and candidates from the
+data and the goal; with `--no-llm` it uses each task's default candidates. It never picks a paid hosted recipe
+unless you pass `--allow-paid`; `run` with a hosted recipe is your consent to its charges.
 
-Train on this machine (uses a GPU when there is one; without one only very small models are practical):
+### Recipes
 
-```bash
-uv sync --extra llm
-uv run --extra llm llm_factory.py chats.jsonl --goal "answer support questions in our tone"
-```
+| Task | Recipe | Wraps | Runs on | Score on held-out data |
+|---|---|---|---|---|
+| tables | `tabular_flaml` | [FLAML](https://github.com/microsoft/FLAML) | CPU | accuracy or R² |
+| tables | `tabular_autogluon` | [AutoGluon](https://github.com/autogluon/autogluon) | CPU (GPU optional) | accuracy or R² |
+| clustering | `cluster_sklearn` | [scikit-learn](https://github.com/scikit-learn/scikit-learn) | CPU | silhouette |
+| images: classify, detect | `vision_yolo` | [Ultralytics YOLO26](https://github.com/ultralytics/ultralytics) (AGPL-3.0) | GPU | top-1 accuracy or mAP50-95 |
+| LLM fine-tuning | `llm_unsloth` | [Unsloth](https://github.com/unslothai/unsloth), GGUF for Ollama | GPU | answer F1 |
+| LLM fine-tuning, SFT or DPO | `llm_llamafactory` | [LLaMA-Factory](https://github.com/hiyouga/LLaMA-Factory) | GPU | answer F1 |
+| LLM fine-tuning, hosted | `llm_together` | [Together AI](https://docs.together.ai/docs/fine-tuning-quickstart) (`TOGETHER_API_KEY`) | their GPUs | their validation loss |
+| LLM from scratch | `llm_pretrain_litgpt` | [LitGPT](https://github.com/Lightning-AI/litgpt) | GPU | validation loss |
+| vision-language | `vlm_unsloth` | [Unsloth](https://github.com/unslothai/unsloth) | GPU | answer F1 |
+| decision models (Jev-style) | `decision_kev` | [Kev](https://github.com/jaredpalmer/kev) | GPU | Kev's benchmark objective |
+| image LoRA | `diffusion_aitoolkit` | [AI Toolkit](https://github.com/ostris/ai-toolkit): Chroma, FLUX, Qwen-Image, SD 3.5 | GPU (24 GB) | none: samples |
+| video LoRA | `diffusion_aitoolkit` | [AI Toolkit](https://github.com/ostris/ai-toolkit): Wan 2.1 / 2.2 (look and style, not motion) | GPU (24 GB) | none: samples |
+| image LoRA, hosted | `image_fal`, `image_replicate` | [fal](https://fal.ai/models/fal-ai/flux-lora-fast-training) (`FAL_KEY`), [Replicate](https://replicate.com/replicate/fast-flux-trainer) (`REPLICATE_API_TOKEN`) | their GPUs | none |
+| text-to-speech | `tts_f5` | [F5-TTS](https://github.com/SWivid/F5-TTS) (weights CC-BY-NC) | GPU | Whisper WER of its speech |
+| text-to-speech | `tts_piper` | [Piper](https://github.com/OHF-Voice/piper1-gpl) (GPL-3.0), voices that run on a CPU | GPU to train | Whisper WER of its speech |
+| voice cloning, hosted | `tts_elevenlabs` | [ElevenLabs](https://elevenlabs.io/docs/eleven-api/guides/how-to/voices/instant-voice-cloning) (`ELEVENLABS_API_KEY`) | their servers | none |
+| speech-to-text | `stt_whisper` | [Whisper](https://huggingface.co/blog/fine-tune-whisper) via Transformers, exported for faster-whisper | GPU | word error rate |
 
-| Option | Meaning |
-|---|---|
-| `--goal` | what the model is for; the agent picks the kind and the candidates from it |
-| `--kind` | `text`, `decision`, `vision`, `stt` or `tts`; guessed when the data makes it obvious |
-| `--models` | comma-separated Hugging Face model ids to try |
-| `--no-llm` | no agent: trains `--models`, or the default candidates for the kind |
-| `--kaggle FILE.ipynb` | write a Kaggle notebook for this plan and stop |
-| `--parallel N` | candidates trained at once (default: one per GPU, else 2) |
-| `--max-rows N` | use at most this many rows |
+Licences differ: check the recipe's line in `factory.py list` and the base model's licence before commercial use.
+OpenAI's fine-tuning is not here: it stopped taking new jobs on 15 December 2026. Hugging Face AutoTrain is
+unmaintained, so the recipes call LLaMA-Factory, Unsloth and Transformers directly.
 
-Set `HF_TOKEN` to use gated or private models and datasets.
+### Data
 
-The download is `runs/<run_id>_llm/<winner>-model.zip`, with a `README.txt` on how to use it. Text models also
-contain `model.gguf` and a `Modelfile`, converted with llama.cpp's converter (cloned on first use):
+`--data` takes a file (csv, tsv, parquet, json, jsonl, xlsx, txt), a folder, an archive (zip, tar), `hf:org/name[:config[:split]]`,
+`kaggle:owner/dataset`, `openml:<id or name>` or an http(s) URL. `show <recipe>` describes the layout each recipe wants
+(for example images with same-name `.txt` captions, or `metadata.csv` with `file|text` lines for speech).
+Common column names are recognised; map others with `--set columns='{"prompt": "question", "response": "answer"}'`.
 
-```bash
-ollama create my-model -f Modelfile
-```
+### Where it runs
 
-Ollama runs text-generation models only, so decision, vision and speech models are exported as Hugging Face model
-folders. A decision model answers from the command line with `python llm_train.py decide . "some text"`.
+| `--target` | Writes | Then |
+|---|---|---|
+| `local` (default) | `runs/<id>/<candidate>/job.py` and runs them, one per GPU | leaderboard and winner printed; model in `<candidate>/outputs` |
+| `script` | the jobs only | `uv run job.py`, or install the listed dependencies and `python job.py` |
+| `notebook` | `notebook.ipynb` (small data embedded) | open in Jupyter or upload to Colab |
+| `kaggle` | the notebook and `kernel-metadata.json` (GPU T4 x2) | `kaggle kernels push -p runs/<id>` |
+| `skypilot` | a `task.yaml` per candidate and `launch.sh` | runs on AWS, GCP, Azure, Kubernetes, RunPod, Lambda, Vast and more |
+| `modal` | a `modal_job.py` per candidate and `launch.sh` | outputs in the Modal volume `ai-factory` |
+| `hf-jobs` | `launch.sh` with `hf jobs uv run` commands | needs `--push-to-hub user/repo`; outputs go there |
+
+`--launch` starts the exported jobs right away (this can cost money). Local runs refuse GPU recipes on a machine
+without a GPU unless you pass `--force`. API keys are read from the environment (or notebook secrets) when a job
+runs and are never written into the generated files.
+
+### Adding a tool
+
+Copy a file in `recipes/`, change its `RECIPE` (task, title, repo, licence, GPU, keys, params, default candidates),
+its dependency header and its `main(p)`: load the data with the helpers in `recipes/_common.py`, call the tool, and
+end with `finish(p, score, metric)`. `factory.py list` picks it up; the tests check that it renders and compiles.
 
 ## Tests
 
